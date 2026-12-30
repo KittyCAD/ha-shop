@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.1
+
+- Clear inventory and pending edits when HA access changes. Keep a late
+  response from closing the next edit or showing a removed holder.
+- Keep confirmed pairings visible on a failed refresh, without offering old
+  slots as live. Expire each controller report independently for Shop and CAM.
+- Replay an HA break report even when the action looked up its own revision.
+- Show workholding separately from numbered tools in the CLI. Check server
+  health on the configured IPv4 or IPv6 listener.
+
 ## 0.3.0
 
 - Record a piece already on a machine without subtracting a spare. Start

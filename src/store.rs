@@ -105,6 +105,19 @@ pub struct Write<'a> {
     pub key: &'a str,
 }
 
+/// Both guard the first write. Only an explicit revision is part of the
+/// caller's intent: the HA bridge can read a newer ETag on the same retry.
+pub enum EventRevision {
+    Explicit(i64),
+    BridgeLookup(i64),
+}
+
+impl From<i64> for EventRevision {
+    fn from(value: i64) -> Self {
+        Self::Explicit(value)
+    }
+}
+
 impl Store {
     pub async fn open(path: &Path) -> Result<Self, Error> {
         let options = SqliteConnectOptions::new()
@@ -293,11 +306,20 @@ impl Store {
         &self,
         auth: Write<'_>,
         id: &str,
-        revision: i64,
+        revision: impl Into<EventRevision>,
         body: &RecordEvent,
     ) -> Result<Item, Error> {
+        let (revision, supplied) = match revision.into() {
+            EventRevision::Explicit(n) => (n, Some(n)),
+            EventRevision::BridgeLookup(n) if matches!(body.change, Action::Break { .. }) => {
+                (n, None)
+            }
+            EventRevision::BridgeLookup(_) => {
+                return Err(Invalid("only HA break reports can infer a revision"));
+            }
+        };
         let actor = auth.actor;
-        self.write(auth, ("event", id, revision, body), async |db| {
+        self.write(auth, ("event", id, supplied, body), async |db| {
             if let Some(note) = &body.note {
                 model::text(note, 500)?;
             }

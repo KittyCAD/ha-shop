@@ -1339,7 +1339,7 @@
   "info": {
     "description": "Private shop inventory. Send a bearer token. Mutations require Idempotency-Key. Item mutations also require the quoted revision in If-Match. Preview Ramp intake before applying.",
     "title": "Shop inventory",
-    "version": "0.3.0"
+    "version": "0.3.1"
   },
   "openapi": "3.0.3",
   "paths": {

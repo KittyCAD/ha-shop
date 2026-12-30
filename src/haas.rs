@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -20,6 +20,52 @@ use crate::{
 const MAX_AGE: Duration = Duration::from_secs(75);
 const MAX_BODY: usize = 8 * 1024 * 1024;
 
+// Haas Stats emits UTC with millisecond precision. The HA adapter uses the
+// equivalent +00:00 suffix. Reject unspecified local times or malformed dates.
+fn observation_time(raw: &str) -> Option<SystemTime> {
+    let utc = raw
+        .strip_suffix('Z')
+        .or_else(|| raw.strip_suffix("+00:00"))?;
+    fn digits(value: &str) -> Option<u64> {
+        if !value.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        value.parse().ok()
+    }
+    fn fields(value: &str, separator: char, first: usize) -> Option<(u64, u64, u64)> {
+        let (a, rest) = value.split_once(separator)?;
+        let (b, c) = rest.split_once(separator)?;
+        if a.len() != first || b.len() != 2 || c.len() != 2 {
+            return None;
+        }
+        Some((digits(a)?, digits(b)?, digits(c)?))
+    }
+    let (date, clock) = utc.split_once('T')?;
+    let (whole, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
+    if !(1..=9).contains(&fraction.len()) {
+        return None;
+    }
+    let (year, month, day) = fields(date, '-', 4)?;
+    let month = month as usize;
+    let (hour, minute, second) = fields(whole, ':', 2)?;
+    if year < 1970 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
+    let february = 28 + leaps(year) - leaps(year - 1);
+    let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if day == 0 || day > lengths[month - 1] {
+        return None;
+    }
+    let days = (year - 1970) * 365 + leaps(year - 1) - leaps(1969)
+        + lengths[..month - 1].iter().sum::<u64>()
+        + day
+        - 1;
+    let nanos = digits(fraction)? * 10_u64.pow(9 - fraction.len() as u32);
+    let seconds = ((days * 24 + hour) * 60 + minute) * 60 + second;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos as u32))
+}
+
 // Only deserialize the fields we use. Do not relay machine serial numbers,
 // addresses, event history, offsets, alarms, etc. through the Shop API.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -34,7 +80,16 @@ struct Enrollment {
     name: String,
     model: Option<String>,
     available: bool,
+    #[schemars(with = "Option<String>")]
+    last_seen: Option<LastSeen>,
     tools: Option<Table>,
+}
+// A bad timestamp invalidates one observation, not the other enrollments.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum LastSeen {
+    Timestamp(String),
+    Invalid(serde::de::IgnoredAny),
 }
 #[derive(Debug, Deserialize, JsonSchema)]
 struct Table {
@@ -301,7 +356,40 @@ pub struct Directory {
 struct Cache {
     updated: Option<Instant>,
     failed: bool,
-    machines: Vec<Machine>,
+    machines: Vec<CachedMachine>,
+}
+
+struct CachedMachine {
+    machine: Machine,
+    observed: Option<Instant>,
+}
+
+impl CachedMachine {
+    fn new(entry: Enrollment, now: SystemTime, updated: Instant) -> Self {
+        // Polling the same sample can't renew its lease. Convert the sample's
+        // age to monotonic time once and keep aging it between directory reads.
+        let observed = match &entry.last_seen {
+            Some(LastSeen::Timestamp(raw)) => observation_time(raw)
+                .and_then(|seen| now.duration_since(seen).ok())
+                .filter(|age| *age <= MAX_AGE)
+                .and_then(|age| updated.checked_sub(age)),
+            _ => None,
+        };
+        Self {
+            machine: entry.into(),
+            observed,
+        }
+    }
+
+    fn snapshot(&self, status: Feed) -> Machine {
+        let mut machine = self.machine.clone();
+        if status != Feed::Current || self.observed.is_none_or(|seen| seen.elapsed() > MAX_AGE) {
+            machine.available = false;
+            machine.tools = None;
+            machine.table_complete = false;
+        }
+        machine
+    }
 }
 
 impl Directory {
@@ -312,14 +400,7 @@ impl Directory {
             None if !self.direct && !cache.failed => Feed::NotConnected,
             _ => Feed::Unavailable,
         };
-        let mut machines = cache.machines.clone();
-        if status != Feed::Current {
-            for m in &mut machines {
-                m.available = false;
-                m.tools = None;
-                m.table_complete = false;
-            }
-        }
+        let machines = cache.machines.iter().map(|m| m.snapshot(status)).collect();
         Fleet { status, machines }
     }
     pub async fn from_bridge(&self, data: Telemetry) -> Result<(), Error> {
@@ -344,9 +425,15 @@ impl Directory {
                 return Err(Error::Invalid("duplicate Haas machine ID"));
             }
         }
-        let machines = data.machines.into_iter().map(Machine::from).collect();
+        let updated = Instant::now();
+        let now = SystemTime::now();
+        let machines = data
+            .machines
+            .into_iter()
+            .map(|entry| CachedMachine::new(entry, now, updated))
+            .collect();
         *self.cache.write().await = Cache {
-            updated: Some(Instant::now()),
+            updated: Some(updated),
             failed: false,
             machines,
         };
@@ -439,15 +526,99 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
 
+    #[test]
+    fn observation_time_is_strictly_utc() {
+        for (timestamp, epoch_millis) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("2000-02-29T12:34:56.789Z", 951827696789),
+            ("2024-01-01T00:00:00.123000+00:00", 1704067200123),
+        ] {
+            assert_eq!(
+                observation_time(timestamp),
+                Some(SystemTime::UNIX_EPOCH + Duration::from_millis(epoch_millis))
+            );
+        }
+        for invalid in [
+            "2099-02-29T01:00:00Z",
+            "2100-02-29T01:00:00Z",
+            "2024-01-01T00:00:00",
+            "2024-04-31T00:01:00Z",
+            "2024-01-01T24:00:00Z",
+            "2024-00-01T00:00:00Z",
+            "2024-01-01T00:00:00.Z",
+            "2024-01-01T00:00:00.0000000001Z",
+            "2024-01-01T00:00:00.+01Z",
+            "2024-01-01T00:00:00.009-02:00",
+        ] {
+            assert_eq!(observation_time(invalid), None);
+        }
+    }
+
     fn sample(tools: Value, raw: u32, unassigned: u32, available: bool) -> Telemetry {
         serde_json::from_value(json!({"machines":[{
             "id":"lathe","name":"Sample lathe","serial_number":"private-serial",
-            "available":available,
+            "available":available,"last_seen":crate::support::last_seen(),
             "tools":{"table_kind":"lathe","station_count":12,"raw_slot_count":raw,
                      "unassigned_tool_count":unassigned,"tools":tools}
         }]}))
         .unwrap()
     }
+    #[tokio::test]
+    async fn fetching_an_old_controller_observation_never_refreshes_its_table() {
+        let dir = Directory::default();
+        for seen in [
+            json!("2001-01-01T00:00:00.000Z"),
+            json!("not a timestamp"),
+            json!(null),
+            json!(17),
+            json!("2099-01-01T00:00:00Z"),
+        ] {
+            let sample: Telemetry = serde_json::from_value(json!({"machines":[{
+                "id":"mill","name":"Demo","available":true,"last_seen":seen,
+                "tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+                         "tools":[{"tool_id":"4","state":"active","pocket":0,"tool_type":"Drill"}]}
+            }]}))
+            .unwrap();
+            dir.from_bridge(sample).await.unwrap();
+            let fleet = dir.snapshot().await;
+            let machine = fleet.enrolled("mill").unwrap();
+            assert!(!machine.available && !machine.table_complete && machine.tools.is_none());
+            let slot = Mount {
+                machine_id: "mill".into(),
+                slot: "T4".into(),
+            };
+            let expected = ExpectedTool {
+                tool_type: Some("Drill".into()),
+            };
+            assert!(
+                fleet
+                    .placement_type(&slot, "cutter", Some(&expected))
+                    .is_err()
+            );
+            assert_eq!(fleet.placement_type(&slot, "cutter", None).unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn machines_age_independently_between_directory_refreshes() {
+        let dir = Directory::default();
+        let rows = json!([{"tool_id":"8","state":"in_pocket","pocket":3}]);
+        let mut fleet = sample(rows.clone(), 1, 0, true);
+        let mut neighbor = sample(rows, 1, 0, true).machines.remove(0);
+        neighbor.id = "neighbor".into();
+        fleet.machines.push(neighbor);
+        dir.from_bridge(fleet).await.unwrap();
+        assert!(dir.snapshot().await.machines.iter().all(|m| m.available));
+        dir.cache.write().await.machines[0].observed =
+            Some(Instant::now() - MAX_AGE - Duration::from_secs(1));
+        let fleet = dir.snapshot().await;
+        let old = fleet.enrolled("lathe").unwrap();
+        assert!(!old.available && old.tools.is_none() && !old.table_complete);
+        let live = fleet.enrolled("neighbor").unwrap();
+        assert!(live.available && live.table_complete);
+        assert_eq!(live.tools.as_ref().unwrap()[0].slot, "T8");
+    }
+
     #[tokio::test]
     async fn unknown_is_not_empty_and_offline_is_not_current() {
         let dir = Directory::default();

@@ -1,7 +1,15 @@
 """Consume a single loaded Haas Stats snapshot. Never copy its configuration."""
 
+from datetime import UTC, datetime
+
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
+
+
+def _last_seen(value: object) -> str | None:
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        return None
+    return value.astimezone(UTC).isoformat(timespec="milliseconds")
 
 
 def _table(source: object) -> dict[str, object] | None:
@@ -44,6 +52,7 @@ def collector_snapshot(hass: HomeAssistant) -> dict[str, object] | None:
                     "name": machine.name,
                     "model": machine.model,
                     "available": machine.available,
+                    "last_seen": _last_seen(getattr(machine, "last_seen", None)),
                     "tools": _table(machine.tools),
                 }
                 for machine in machines.values()

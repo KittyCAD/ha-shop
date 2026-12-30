@@ -68,6 +68,7 @@ def register(hass: HomeAssistant) -> None:
                 path + "/events",
                 principal=user.id,
                 revision=etag,
+                inferred_revision=revision is None,
                 key=operation,
                 body=json.dumps(payload).encode(),
             )

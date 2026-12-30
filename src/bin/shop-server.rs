@@ -5,7 +5,11 @@ use ha_shop::{
     api::{self, Access},
     store::Store,
 };
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
+    time::Duration,
+};
 
 #[derive(Parser)]
 #[command(name = "shop-server", version, about = "Local Shop inventory service")]
@@ -46,7 +50,15 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if options.health_check {
-        let url = format!("http://127.0.0.1:{}/health", options.bind.port());
+        let mut address = options.bind;
+        if address.ip().is_unspecified() {
+            address.set_ip(if address.is_ipv4() {
+                Ipv4Addr::LOCALHOST.into()
+            } else {
+                Ipv6Addr::LOCALHOST.into()
+            });
+        }
+        let url = format!("http://{address}/health");
         let response = reqwest::Client::builder()
             .timeout(Duration::from_secs(3))
             .no_proxy()

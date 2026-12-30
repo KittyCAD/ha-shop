@@ -94,6 +94,7 @@ class ShopClient:
         body: bytes | None = None,
         key: str | None = None,
         revision: str | None = None,
+        inferred_revision: bool = False,
         limit: int = MAX_RESPONSE_BYTES,
     ) -> Reply:
         if not path.startswith("/v1/"):
@@ -109,6 +110,8 @@ class ShopClient:
                 headers["Idempotency-Key"] = key
             if revision is not None:
                 headers["If-Match"] = revision
+                if inferred_revision:
+                    headers["X-Shop-Revision-Source"] = "bridge"
         try:
             async with (
                 asyncio.timeout(REQUEST_TIMEOUT_SECONDS),

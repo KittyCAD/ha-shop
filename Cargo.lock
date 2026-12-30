@@ -881,7 +881,7 @@ source = "git+https://github.com/jessfraz/ha-app-kit?tag=v0.1.27#a1f68f3c1806705
 
 [[package]]
 name = "ha-shop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "clap",

@@ -5,6 +5,9 @@ pub mod haas;
 pub mod model;
 pub mod ramp;
 pub mod store;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod support;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

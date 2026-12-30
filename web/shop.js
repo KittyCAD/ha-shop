@@ -254,6 +254,7 @@ const styleSheets = Promise.all(
 class ShopPanel extends HTMLElement {
   #root = this.attachShadow({ mode: "open" });
   #hass;
+  #userId;
   #token;
   #started = false;
   #auth = false;
@@ -272,14 +273,17 @@ class ShopPanel extends HTMLElement {
   #toolbar;
   #returnTo = "/";
   #fleet = { status: "not_connected", machines: [] };
-  #pending;
   #standalone;
 
   set hass(hass) {
+    const previous = this.#userId;
+    this.#userId = hass?.user?.id;
     this.#hass = hass;
-    const dark = hass.themes?.darkMode;
+    const dark = hass?.themes?.darkMode;
     if (typeof dark === "boolean") this.dataset.theme = dark ? "dark" : "light";
-    if (this.#started && !this.#auth) this.#connect();
+    if (!this.#started || this.#standalone || previous === this.#userId) return;
+    if (previous) this.#signOut();
+    if (this.#userId) this.#refresh(true);
   }
 
   connectedCallback() {
@@ -293,19 +297,18 @@ class ShopPanel extends HTMLElement {
 
   disconnectedCallback() {
     this.#started = false;
-    this.#cards.clear();
-    this.#auth = false;
-    this.#token = null;
-    this.#generation++;
     this.#nav?.stop();
     clearInterval(this.#timer);
+    this.#clearSession();
+    this.#root.replaceChildren();
   }
 
   #get = (id) => this.#root.getElementById(id);
 
   async #start() {
+    const generation = this.#generation;
     this.#root.adoptedStyleSheets = await styleSheets;
-    if (!this.isConnected) return;
+    if (!this.isConnected || generation !== this.#generation) return;
     // Only constant application markup goes through the HTML parser.
     this.#root.innerHTML = `
       <header></header>
@@ -419,6 +422,9 @@ class ShopPanel extends HTMLElement {
     this.#nav = createAppNavigation({
       scope: "haShop",
       base: new URL(location.pathname, location.origin),
+      // The HA panel can be /ha-shop without a trailing slash. Resolving
+      // "./" on sign-out would leave that panel and target HA's root.
+      writeLocal: (path, base) => new URL(path === "/" ? "" : "#" + path, base),
       parse: (path) =>
         /^\/(?:new|item\/[a-zA-Z0-9_-]{1,96}|machines(?:\/[a-zA-Z0-9_-]{1,96}(?:\/(?:T\d{1,10}|pair|assign\/[a-zA-Z0-9_-]{1,96}))?)?)?$/.test(
           path,
@@ -455,48 +461,76 @@ class ShopPanel extends HTMLElement {
     this.#nav.start();
     this.#get("login").onsubmit = (event) => {
       event.preventDefault();
+      if (!this.#standalone || this.#auth || this.#get("refresh").disabled)
+        return;
       const control = this.#get("login").elements.credential;
       this.#token = control.value.trim();
       control.value = "";
-      this.#connect();
+      this.#refresh(true);
     };
     this.#started = true;
     if (this.#standalone) this.#get("login").hidden = false;
-    else if (this.#hass) this.#connect();
+    else if (this.#userId) this.#refresh(true);
     this.#timer = setInterval(() => {
       if (this.#auth && !dialog.open && !document.hidden && !this.#busy)
         this.#refresh(false);
     }, 15000);
   }
 
-  #signOut() {
+  #clearSession() {
     this.#generation++;
     this.#token = null;
     this.#auth = false;
-    this.#pending = null;
+    this.#busy = false;
+    this.#opener = null;
+    this.#returnTo = "/";
+    this.#role = "reader";
+    this.cursor = undefined;
     this.#items = [];
     this.#cards.clear();
     this.#fleet = { status: "not_connected", machines: [] };
+  }
+
+  #signOut() {
+    this.#clearSession();
     this.#get("views").hidden = this.#get("machines").hidden = true;
     this.#get("machines").replaceChildren();
-    this.#returnTo = "/";
-    this.#role = "reader";
     this.#get("inventory").hidden = true;
     this.#get("add").hidden = true;
-    this.#get("sign-out").hidden = true;
-    this.#get("login").hidden = false;
-    this.#root.querySelector("#rows").replaceChildren();
+    if (this.#standalone) this.#get("sign-out").hidden = true;
+    this.#get("login").hidden = !this.#standalone;
+    this.#get("rows").replaceChildren();
+    this.#get("close").disabled = false;
+    this.#setRefreshing(false);
     this.#get("dialog").close();
     this.#get("body").replaceChildren();
+    this.#get("bottom").replaceChildren();
     this.#get("heading").textContent = "";
+    this.#get("problem").hidden = true;
     this.#shell.setStatus("Signed out");
     setNotice(this.#get("notice"), "");
     this.#reset();
     this.#nav.go("/", { replace: true });
-    this.#get("login").elements.credential.focus();
+    if (this.#standalone) this.#get("login").elements.credential.focus();
+  }
+
+  async #accessDenied(error, writing) {
+    this.#signOut();
+    if (!this.#standalone) this.#shell.setStatus("Access denied", "error");
+    if (!this.#standalone && writing && error.status === 403) {
+      // Control can be revoked independently of read access. Never retry a write.
+      const reload = this.#refresh(false);
+      const generation = this.#generation;
+      await reload;
+      if (generation !== this.#generation || !this.#auth) return;
+    }
+    const problem = this.#get("problem");
+    problem.textContent = error.message;
+    problem.hidden = false;
   }
 
   async #request(path, options = {}) {
+    const generation = this.#generation;
     const init = {
       method: options.method ?? "GET",
       headers: { ...options.headers },
@@ -532,27 +566,60 @@ class ShopPanel extends HTMLElement {
           "Shop is unavailable. Check the connection and retry.",
       );
       error.status = response.status;
+      // A denied history request is just as authoritative as a denied refresh.
+      if (generation === this.#generation && [401, 403].includes(error.status))
+        await this.#accessDenied(error, init.method !== "GET");
       throw error;
     }
     return response.json();
   }
 
-  async #connect() {
-    if (this.#pending || this.#auth) return;
-    this.#pending = true;
-    try {
-      await this.#refresh(true);
-    } finally {
-      this.#pending = false;
+  #setRefreshing(busy) {
+    setButtonBusy(this.#get("refresh"), busy);
+    if (this.#standalone) {
+      const login = this.#get("login");
+      login.elements.credential.disabled = busy;
+      setButtonBusy(login.querySelector("button"), busy);
     }
   }
 
+  // A refresh can finish just after the operator opens a dialog. Invalidate
+  // stale machine choices, not another machine's pairing or an unrelated edit.
+  #refreshRoute(previous, { force = false, items = this.#items } = {}) {
+    if (force || !this.#get("dialog").open) return this.#showRoute();
+    const edit = this.#get("edit");
+    if (edit && !edit.hasAttribute("data-pairing")) return;
+    const id = edit?.dataset.pairing;
+    // The holder can change without any change to the controller's T number.
+    const relevant = (fleet, inventory) => [
+      id ? fleet.machines.find((m) => m.id === id) : fleet.machines,
+      inventory
+        .filter(
+          (item) =>
+            item.id === edit?.dataset.part ||
+            positions(item).some((p) => !id || p.machine_id === id),
+        )
+        .map((item) => [item.id, item.revision]),
+    ];
+    if (
+      previous.status !== this.#fleet.status ||
+      JSON.stringify(relevant(previous, items)) !==
+        JSON.stringify(relevant(this.#fleet, this.#items))
+    )
+      this.#showRoute();
+  }
+
   async #refresh(announce) {
-    if ((this.#standalone && !this.#token) || this.#busy || !this.#started)
+    // A timer tick must not supersede a slower request or its access denial.
+    if (
+      !(this.#standalone ? this.#token : this.#userId) ||
+      this.#busy ||
+      !this.#started ||
+      this.#get("refresh").disabled
+    )
       return;
     const generation = ++this.#generation;
-    const refresh = this.#get("refresh");
-    setButtonBusy(refresh, true);
+    this.#setRefreshing(true);
     this.#get("problem").hidden = true;
     try {
       const [info, snapshot, fleet] = await Promise.all([
@@ -562,11 +629,14 @@ class ShopPanel extends HTMLElement {
       ]);
       if (generation !== this.#generation || !this.isConnected) return;
       const first = !this.#auth;
+      const accessChanged = info.access !== this.#role;
+      const previous = this.#fleet;
+      const items = this.#items;
       const changed =
         snapshot.cursor !== this.cursor ||
         first ||
-        info.access !== this.#role ||
-        JSON.stringify(fleet) !== JSON.stringify(this.#fleet);
+        accessChanged ||
+        JSON.stringify(fleet) !== JSON.stringify(previous);
       this.#fleet = fleet;
       this.cursor = snapshot.cursor;
       const live = new Set(snapshot.items.map((i) => i.id));
@@ -588,14 +658,28 @@ class ShopPanel extends HTMLElement {
         this.#role === "reader" ? "Read only" : "Connected",
         "ok",
       );
-      if (changed) this.#render();
-      if (first || (changed && !this.#get("dialog").open)) this.#showRoute();
+      if (changed) {
+        this.#render();
+        this.#refreshRoute(previous, { force: first || accessChanged, items });
+      }
       if (announce && !first)
         setNotice(this.#get("notice"), "Inventory refreshed.");
       else if (first) setNotice(this.#get("notice"), "");
     } catch (error) {
       if (generation !== this.#generation) return;
-      if (error.status === 401 && this.#standalone) this.#signOut();
+      if (this.#fleet.status === "current") {
+        const previous = this.#fleet;
+        this.#fleet = {
+          status: "unavailable",
+          machines: previous.machines.map((m) => ({
+            ...m,
+            available: false,
+            tools: null,
+            table_complete: false,
+          })),
+        };
+        this.#refreshRoute(previous);
+      }
       this.#shell.setStatus("Unavailable", "error");
       const problem = this.#get("problem");
       problem.textContent =
@@ -603,7 +687,7 @@ class ShopPanel extends HTMLElement {
         (this.#auth ? " Showing the last saved results." : "");
       problem.hidden = false;
     } finally {
-      setButtonBusy(refresh, false);
+      if (generation === this.#generation) this.#setRefreshing(false);
     }
   }
 
@@ -980,6 +1064,7 @@ class ShopPanel extends HTMLElement {
         notice: join(machine.name, slot.slot, "Cutter confirmed") + ".",
       }),
     );
+    form.dataset.pairing = machine.id;
     form.append(
       el("strong", "wide", "Is this cutter still installed?"),
       el("p", "wide", join(slot.cutter.product.name, partDetails(slot.cutter))),
@@ -1187,6 +1272,7 @@ class ShopPanel extends HTMLElement {
         };
       },
     );
+    form.dataset.pairing = machine?.id ?? "";
     const actions = this.#get("bottom").querySelector(".actions");
     const submit = actions.querySelector('button[type="submit"]');
     // Close is always in the heading. Never swap a Cancel touch target
@@ -1212,6 +1298,7 @@ class ShopPanel extends HTMLElement {
     submit.setAttribute("aria-describedby", effect.id);
     useSpare.setAttribute("aria-describedby", effect.id);
     const show = () => {
+      form.dataset.part = part?.id ?? "";
       preview.replaceChildren();
       preview.hidden = true;
       effect.hidden = true;
@@ -1367,6 +1454,7 @@ class ShopPanel extends HTMLElement {
       });
       selector.onchange = () => {
         target = machines.find((m) => m.id === selector.value);
+        form.dataset.pairing = target?.id ?? "";
         choosePosition();
       };
     } else if (item) controls.hidden = true;
@@ -1676,6 +1764,8 @@ class ShopPanel extends HTMLElement {
     footer.append(error, actions);
     footer.hidden = false;
     body.append(form);
+    const stillEditing = () =>
+      this.#get("edit") === form && this.#get("dialog").open;
     let intent = null;
     form.onsubmit = async (event) => {
       event.preventDefault();
@@ -1695,7 +1785,8 @@ class ShopPanel extends HTMLElement {
       const headers = { "Idempotency-Key": intent.key };
       if (request.revision) headers["If-Match"] = '"' + request.revision + '"';
       this.#busy = true;
-      ++this.#generation;
+      const generation = ++this.#generation;
+      this.#setRefreshing(false);
       error.hidden = true;
       cancel.disabled = this.#get("close").disabled = true;
       form.inert = actions.inert = true;
@@ -1708,6 +1799,7 @@ class ShopPanel extends HTMLElement {
           headers,
         });
       } catch (reason) {
+        if (generation !== this.#generation) return;
         error.textContent = reason.status
           ? reason.message
           : "No confirmation received. Retry without changing the form.";
@@ -1717,30 +1809,38 @@ class ShopPanel extends HTMLElement {
           error.append(
             button("Refresh", async () => {
               await this.#refresh(false);
-              this.#showRoute();
+              if (stillEditing()) this.#showRoute();
             }),
           );
         }
         error.hidden = false;
       } finally {
-        this.#busy = false;
-        form.inert = actions.inert = false;
-        setButtonBusy(submit, false);
-        cancel.disabled = this.#get("close").disabled = false;
+        if (generation === this.#generation) {
+          this.#busy = false;
+          form.inert = actions.inert = false;
+          setButtonBusy(submit, false);
+          cancel.disabled = this.#get("close").disabled = false;
+        }
       }
-      if (!saved || !this.isConnected) return;
+      if (!saved || !this.isConnected || generation !== this.#generation)
+        return;
       // The committed response is authoritative even if the next refresh fails.
-      this.#items = this.#items.filter((i) => i.id !== saved.id).concat(saved);
+      const items = this.#items;
+      this.#items = items.filter((i) => i.id !== saved.id).concat(saved);
       this.#render();
-      if (
-        this.#route.startsWith("/item/") &&
-        this.#returnTo.startsWith("/machines/")
-      ) {
-        // An undo or break may have just emptied the source slot. Return to
-        // the machine, not a new picker obscuring the successful change.
-        this.#returnTo = this.#returnTo.split("/").slice(0, 3).join("/");
+      // Phone Back can navigate away from a disabled sheet during the save.
+      if (stillEditing()) {
+        if (
+          this.#route.startsWith("/item/") &&
+          this.#returnTo.startsWith("/machines/")
+        ) {
+          // A break can empty a slot. Return to the machine, not a new picker.
+          this.#returnTo = this.#returnTo.split("/").slice(0, 3).join("/");
+        }
+        this.#dismiss();
+      } else {
+        this.#refreshRoute(this.#fleet, { items });
       }
-      if (this.#route !== "/") this.#dismiss();
       setNotice(
         this.#get("notice"),
         saved.product.name + " · " + request.notice,
