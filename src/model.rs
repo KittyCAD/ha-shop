@@ -14,6 +14,7 @@ pub enum Kind {
     EndMill,
     FaceMill,
     ChamferMill,
+    ThreadMill,
     Tap,
     Reamer,
     Insert,
@@ -25,6 +26,11 @@ pub enum Kind {
     Plate,
     Fixture,
     Consumable,
+    HandTool,
+    PowerTool,
+    MeasuringTool,
+    ToolSet,
+    Accessory,
     Assembly,
     Other,
 }
@@ -32,7 +38,13 @@ pub enum Kind {
 impl Kind {
     pub fn role(self) -> Result<&'static str, Error> {
         match self {
-            Self::Other | Self::Consumable => Err(Invalid("item cannot be mounted")),
+            Self::HandTool
+            | Self::PowerTool
+            | Self::MeasuringTool
+            | Self::ToolSet
+            | Self::Accessory
+            | Self::Other
+            | Self::Consumable => Err(Invalid("item cannot be mounted")),
             Self::Vise | Self::Jaw | Self::Plate | Self::Fixture => Ok("fixture"),
             Self::Holder | Self::Collet | Self::Extension => Ok("holder"),
             _ => Ok("cutter"),

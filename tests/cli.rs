@@ -503,3 +503,47 @@ async fn baseline_receipt_keys_survive_the_source_upgrade() {
     assert_eq!(invoke(&url, &["summary"], b"")["records"], 1);
     server.close().await.unwrap();
 }
+#[test]
+fn inventory_names_do_not_get_lost_as_fees_or_misread_as_cutters() {
+    let products = [
+        ("Feeder roll", "accessory"),
+        ("Clamping\u{99} jaw pair", "jaw"),
+        (
+            "Centering vise base for 80 mm jaws (does not include jaws)",
+            "vise",
+        ),
+        ("Quick-Point clamping studs", "fixture"),
+        ("Probe calibration kit with ring gauge", "measuring_tool"),
+        ("1/4 inch hydraulic chuck collet", "collet"),
+        ("ER16 collet chuck", "holder"),
+        ("End mill holder", "holder"),
+        ("Collet set, 4 pieces", "tool_set"),
+        ("Drill chuck spanner wrench", "hand_tool"),
+        ("Drill set", "tool_set"),
+        ("Digital caliper", "measuring_tool"),
+        ("Cordless drill", "power_tool"),
+        ("Coolant-fed carbide drill", "drill"),
+        ("Chip-free tap", "tap"),
+        ("Thread mill", "thread_mill"),
+        ("Carbide chamfering end mill", "chamfer_mill"),
+        ("Tap wrench", "hand_tool"),
+    ];
+    let items = products
+        .iter()
+        .map(|(name, _)| json!({"item_name":name}))
+        .chain([
+            json!({"item_name":"Fee: processing"}),
+            json!({"item_name":"Shipping cost"}),
+            json!({"item_name":"Fees"}),
+            json!({"item_name":"Sales tax"}),
+        ])
+        .collect::<Vec<_>>();
+    let batch = scanned(&receipt("test", "charge", json!(items)));
+    let lines = batch["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), products.len());
+    for (index, (line, (name, kind))) in lines.iter().zip(products).enumerate() {
+        assert_eq!(line["source"]["line_index"], index, "{name}");
+        assert_eq!(line["kind"], kind, "{name}");
+    }
+    assert_eq!(lines[1]["name"], "Clamping™ jaw pair");
+}

@@ -14,8 +14,22 @@ function node(parent, tag, attributes = {}) {
 export function role(kind) {
   if (["vise", "jaw", "plate", "fixture"].includes(kind)) return "fixture";
   if (["holder", "collet", "extension"].includes(kind)) return "holder";
-  if (["consumable", "other"].includes(kind)) return null;
-  return "cutter";
+  if (
+    [
+      "drill",
+      "spot_drill",
+      "end_mill",
+      "face_mill",
+      "chamfer_mill",
+      "thread_mill",
+      "tap",
+      "reamer",
+      "insert",
+      "assembly",
+    ].includes(kind)
+  )
+    return "cutter";
+  return null;
 }
 
 // Telemetry has no authority over physical inventory. Union the two sources

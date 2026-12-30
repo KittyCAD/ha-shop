@@ -42,7 +42,9 @@ to a CAM document.
    }
    ```
 
-4. In Fusion's **Scripts and Add-Ins**, add the `ShopSync` directory and run
+4. Extract [ShopSync.zip](https://github.com/KittyCAD/ha-shop/releases/latest/download/ShopSync.zip)
+   or use this checkout's `fusion/ShopSync` folder. In Fusion's
+   **Scripts and Add-Ins**, add the `ShopSync` directory and run
    the add-in. Invoke **Sync Shop tools** in the Design workspace's add-ins
    panel. Review the local library and physical setup before using any tools.
 

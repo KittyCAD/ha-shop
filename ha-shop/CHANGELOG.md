@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.0
+
+- Remember Ramp sources and alternate scans across restarts. Check for new
+  purchases without sending raw receipts, prices, or names to Shop.
+- Select an explicit read-only SSO profile for Ramp scans.
+- Distinguish hand, measuring and power tools, sets, accessories and thread mills.
+  Kits and hand tools cannot be mounted in a machine slot.
+- Reuse unchanged inventory cards while searching and refreshing the gallery.
+- Include the optional Fusion add-in and build the Supervisor app from the
+  release's verified Linux binaries.
+
 ## 0.1.0
 
 - Track shop inventory, reusable product definitions and confirmed placements.

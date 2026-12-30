@@ -29,13 +29,14 @@ def main() -> None:
     )
     versions = {
         manifest["version"],
+        read_json("fusion/ShopSync/ShopSync.manifest")["version"],
         addon["version"],
         service,
         schema["info"]["version"],
         pyproject["project"]["version"],
     }
     if len(versions) != 1 or (tag and tag != f"v{service}"):
-        sys.exit("Service, CLI, API, HA App, companion and tag versions must agree")
+        sys.exit("Service, CLI, API, HA, Fusion and tag versions must agree")
     if hacs["filename"] != "ha_shop.zip" or not hacs["zip_release"]:
         sys.exit("The companion ZIP must be the Marketplace release asset")
     if manifest["domain"] != "ha_shop" or addon["discovery"] != [manifest["domain"]]:

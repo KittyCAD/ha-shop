@@ -49,6 +49,10 @@ jobs:
           uv run --frozen ruff format --check custom_components tests_ha tests_frontend scripts fusion tests_fusion
           uv run --frozen ty check --error-on-warning custom_components tests_ha tests_frontend fusion/ShopSync/sync.py tests_fusion
           uv run --frozen pytest -q tests_ha tests_fusion
+      - name: Package the tracked Fusion add-in
+        run: |
+          git archive --format=zip --output=dist/ShopSync.zip HEAD:fusion ShopSync
+          uv run --frozen python -m zipfile -t dist/ShopSync.zip
       - name: Check responsive behavior with the runner's Google Chrome
         run: |
           google-chrome --version
@@ -63,7 +67,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: companion
-          path: dist/ha_shop.zip
+          path: |
+            dist/ha_shop.zip
+            dist/ShopSync.zip
           if-no-files-found: error
 
   binaries:
@@ -104,6 +110,7 @@ jobs:
           cd release
           sha256sum -c -- *.sha256
           sha256sum ha_shop.zip > ha_shop.zip.sha256
+          sha256sum ShopSync.zip > ShopSync.zip.sha256
           gh release create "$GITHUB_REF_NAME" ./* --verify-tag --repo "$REPOSITORY" \
             --title "Shop $GITHUB_REF_NAME" \
-            --notes "Home Assistant inventory for tooling, workholding and machines. The companion is ha_shop.zip. Native archives include ha-shop and shop-server."
+            --notes "Home Assistant inventory for tooling, workholding and machines. The companion is ha_shop.zip and the optional Fusion add-in is ShopSync.zip. Native archives include ha-shop and shop-server."
