@@ -22,6 +22,8 @@ credentials in Home Assistant.
   reorder or undo the latest operator change. The history remains intact.
 - A purchase is not a count. Ramp lines first appear under **Needs count**.
   Count only usable, unmounted pieces. Broken and installed pieces stay separate.
+  On repeat scans, `ha-shop ramp scan --new-only` checks saved sources and
+  leaves changed or ambiguous receipts for [review](docs/ramp.md#repeat-scans).
 - The optional [Fusion add-in](fusion/) syncs verified stock or paired assemblies
   into its own local tool library. It uses reviewed Fusion definitions, not
   guessed geometry, and never changes an open document.

@@ -17,6 +17,8 @@ use crate::{
     ramp::{Apply, Decision, Preview, Proposed, RampBatch},
 };
 
+mod provenance;
+
 #[derive(Clone)]
 pub struct Store(SqlitePool, Directory);
 
@@ -68,7 +70,10 @@ const MOUNTED: &str = "SELECT * FROM stock_view WHERE id IN (SELECT item_id FROM
 const HISTORY: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE item_id=? AND sequence>? ORDER BY sequence LIMIT ?";
 const FEED: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE sequence>? ORDER BY sequence LIMIT ?";
 const LAST_TWO: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE item_id=? ORDER BY sequence DESC LIMIT 2";
-const FIND_LINE: &str = "SELECT fingerprint,item_id FROM ramp_lines WHERE source_key=?";
+const FIND_LINE: &str = "SELECT l.source_key,l.fingerprint,l.item_id,s.original_key,
+    s.receipt_key,s.line_index,s.line_key,s.scan_key
+    FROM ramp_lines l LEFT JOIN ramp_sources s ON s.source_key=l.source_key
+    WHERE l.source_key=?";
 const REPLAY: &str = "SELECT fingerprint,response FROM operations WHERE actor=? AND key=?";
 const FIND_PRODUCT: &str = "SELECT spec FROM products WHERE id=?";
 const FIND_PART: &str = "SELECT id FROM products WHERE part_key=?";
@@ -533,22 +538,8 @@ async fn intake(
     let mut versions = Vec::new();
     for (index, line) in batch.lines.iter().enumerate() {
         line.validate()?;
-        let fingerprint = crate::digest(serde_json::to_vec(line)?);
-        let prior: Option<(String, String)> = sqlx::query_as(FIND_LINE)
-            .bind(&line.source_key)
-            .fetch_optional(&mut *db)
-            .await?;
-        if let Some((saved, item_id)) = prior {
-            let decision = if fingerprint == saved {
-                Decision::Duplicate
-            } else {
-                Decision::Conflict
-            };
-            lines.push(Proposed {
-                index,
-                item_id,
-                decision,
-            });
+        if let Some(prior) = provenance::seen(db, index, line).await? {
+            lines.push(prior);
             continue;
         }
         let spec = line.definition();
@@ -574,6 +565,7 @@ async fn intake(
                     index,
                     item_id: pid.clone(),
                     decision: Decision::Conflict,
+                    prior_source_key: None,
                 });
                 continue;
             }
@@ -599,6 +591,7 @@ async fn intake(
                 index,
                 item_id: item.id,
                 decision: Decision::Conflict,
+                prior_source_key: None,
             });
             continue;
         }
@@ -615,16 +608,12 @@ async fn intake(
             Decision::New
         };
         log(db, &item, actor, "purchased", None).await?;
-        sqlx::query(REMEMBER_LINE)
-            .bind(&line.source_key)
-            .bind(fingerprint)
-            .bind(&item.id)
-            .execute(&mut *db)
-            .await?;
+        provenance::remember(db, line, &item.id, &line.source_key).await?;
         lines.push(Proposed {
             index,
             item_id: item.id,
             decision,
+            prior_source_key: None,
         });
     }
     let review = crate::digest(serde_json::to_vec(&(batch, &lines, versions))?);

@@ -2,6 +2,7 @@
 
 ```text
 Ramp agent CLI -> local scanner -> human review -> /v1/imports
+                 |-> optional source-only check -> /v1/imports/check
                                                    |
 Shop CLI / native UI --------> authenticated Rust service -> SQLite
                                       ^

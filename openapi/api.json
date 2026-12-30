@@ -338,6 +338,20 @@
         ],
         "type": "object"
       },
+      "Checked": {
+        "properties": {
+          "decisions": {
+            "items": {
+              "$ref": "#/components/schemas/Decision"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "decisions"
+        ],
+        "type": "object"
+      },
       "CreateItem": {
         "additionalProperties": false,
         "description": "Create a bin or one asset. Supply an existing product ID or a new definition.",
@@ -825,6 +839,11 @@
           },
           "item_id": {
             "type": "string"
+          },
+          "prior_source_key": {
+            "description": "Earlier line to inspect when multiple scans could refer to one purchase.",
+            "nullable": true,
+            "type": "string"
           }
         },
         "required": [
@@ -878,6 +897,24 @@
             "nullable": true,
             "type": "integer"
           },
+          "resolution": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Resolution"
+              }
+            ],
+            "description": "Optional resolution for a second attachment or a split charge.",
+            "nullable": true
+          },
+          "source": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Source"
+              }
+            ],
+            "description": "Source metadata from the scanner. Absent for v0.1.0 batches.",
+            "nullable": true
+          },
           "source_key": {
             "description": "Opaque SHA-256 identifier for one logical Ramp purchase line.",
             "type": "string"
@@ -906,6 +943,44 @@
         ],
         "type": "object"
       },
+      "Resolution": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "distinct"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "duplicate_of"
+                ],
+                "type": "string"
+              },
+              "source_key": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "source_key"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Snapshot": {
         "properties": {
           "cursor": {
@@ -926,6 +1001,71 @@
           "cursor",
           "items",
           "version"
+        ],
+        "type": "object"
+      },
+      "Source": {
+        "additionalProperties": false,
+        "description": "Only opaque keys and a zero-based position leave the scanner. The observed line survives edits made to its display name, category or destination bin.",
+        "properties": {
+          "line_index": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "line_key": {
+            "description": "Product text and occurrence within this receipt, independent of row order.",
+            "type": "string"
+          },
+          "purchase_key": {
+            "nullable": true,
+            "type": "string"
+          },
+          "receipt_key": {
+            "type": "string"
+          },
+          "scan_key": {
+            "description": "Original text, part information and quantity, before review.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "line_index",
+          "line_key",
+          "receipt_key",
+          "scan_key"
+        ],
+        "type": "object"
+      },
+      "SourceCheck": {
+        "additionalProperties": false,
+        "description": "A rescan can check the ledger before any names are sent to the server.",
+        "properties": {
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          },
+          "source_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "source_key"
+        ],
+        "type": "object"
+      },
+      "SourceChecks": {
+        "additionalProperties": false,
+        "properties": {
+          "lines": {
+            "items": {
+              "$ref": "#/components/schemas/SourceCheck"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "lines"
         ],
         "type": "object"
       },
@@ -1264,6 +1404,64 @@
           }
         ],
         "summary": "Apply a reviewed batch atomically. Receipt lines never increase usable stock.",
+        "tags": [
+          "imports"
+        ]
+      }
+    },
+    "/v1/imports/check": {
+      "post": {
+        "operationId": "check_sources",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceChecks"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Checked"
+                }
+              }
+            },
+            "description": "successful operation",
+            "headers": {
+              "cache-control": {
+                "required": true,
+                "schema": {
+                  "type": "string"
+                },
+                "style": "simple"
+              },
+              "etag": {
+                "schema": {
+                  "nullable": true,
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Check up to 500 opaque Ramp sources without sending product names.",
         "tags": [
           "imports"
         ]

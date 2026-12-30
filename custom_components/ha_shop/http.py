@@ -30,7 +30,7 @@ _ROUTES = (
     (re.compile(rf"machines/{_ID}/tools"), {"GET"}, set()),
     (re.compile(rf"inventory/{_ID}/events"), {"GET", "POST"}, _PAGE),
     (re.compile("changes"), {"GET"}, _PAGE),
-    (re.compile("imports(?:/preview)?"), {"POST"}, set()),
+    (re.compile("imports(?:/(?:preview|check))?"), {"POST"}, set()),
 )
 
 
@@ -109,7 +109,11 @@ class ShopView(HomeAssistantView):
                 },
                 headers=headers,
             )
-        if write and result.status == 200 and path != "imports/preview":
+        if (
+            write
+            and result.status == 200
+            and path not in {"imports/preview", "imports/check"}
+        ):
             self._hass.async_create_task(coordinator.async_request_refresh())
         return web.Response(
             body=result.data,

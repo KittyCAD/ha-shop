@@ -20,7 +20,7 @@ use crate::{
     error::Error,
     haas::{Fleet, MachineTools, Telemetry},
     model::{Changes, CreateItem, Filter, Item, Product, RecordEvent, Snapshot, Summary},
-    ramp::{Apply, Preview, RampBatch},
+    ramp::{Apply, Checked, Preview, RampBatch, SourceChecks},
     store::{Store, Write},
 };
 
@@ -301,16 +301,34 @@ async fn changes(req: Request, query: Query<Page>) -> Result<Reply<Changes>, Htt
             .await?,
     ))
 }
-/// Preview sanitized Ramp lines without committing any changes.
-#[endpoint {method=POST,path="/v1/imports/preview",tags=["imports"]}]
-async fn preview(req: Request, body: TypedBody<RampBatch>) -> Result<Reply<Preview>, HttpError> {
-    if authenticate(&req)? == Access::Reader {
+fn require_operator(req: &Request) -> Result<(), HttpError> {
+    if authenticate(req)? == Access::Reader {
         return Err(HttpError::for_client_error(
             None,
             Status::FORBIDDEN,
             "operator credential required".into(),
         ));
     }
+    Ok(())
+}
+/// Check up to 500 opaque Ramp sources without sending product names.
+#[endpoint {method=POST,path="/v1/imports/check",tags=["imports"]}]
+async fn check_sources(
+    req: Request,
+    body: TypedBody<SourceChecks>,
+) -> Result<Reply<Checked>, HttpError> {
+    require_operator(&req)?;
+    Ok(reply(
+        req.context()
+            .store
+            .check_sources(&body.into_inner())
+            .await?,
+    ))
+}
+/// Preview sanitized Ramp lines without committing any changes.
+#[endpoint {method=POST,path="/v1/imports/preview",tags=["imports"]}]
+async fn preview(req: Request, body: TypedBody<RampBatch>) -> Result<Reply<Preview>, HttpError> {
+    require_operator(&req)?;
     Ok(reply(
         req.context().store.preview(&body.into_inner()).await?,
     ))
@@ -367,7 +385,7 @@ async fn static_asset(_req: Request, path: Path<Id>) -> Result<Response<Body>, H
 
 fn description() -> Result<ApiDescription<Arc<Context>>> {
     let mut api = ApiDescription::new();
-    let endpoints: [dropshot::ApiEndpoint<Arc<Context>>; 18] = [
+    let endpoints: [dropshot::ApiEndpoint<Arc<Context>>; _] = [
         health.into(),
         system.into(),
         summary.into(),
@@ -382,6 +400,7 @@ fn description() -> Result<ApiDescription<Arc<Context>>> {
         record.into(),
         history.into(),
         changes.into(),
+        check_sources.into(),
         preview.into(),
         apply_import.into(),
         schema.into(),
@@ -417,7 +436,7 @@ pub fn openapi() -> Result<serde_json::Value> {
     {
         for (method, operation) in methods.as_object_mut().context("OpenAPI operations")? {
             operation["security"] = json!([{"bearer":[]}]);
-            if method == "get" || path.ends_with("/preview") {
+            if method == "get" || path.ends_with("/preview") || path.ends_with("/check") {
                 continue;
             }
             if operation.get("parameters").is_none() {
