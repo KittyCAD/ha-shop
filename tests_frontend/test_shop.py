@@ -10,7 +10,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from playwright.async_api import Page, async_playwright, expect
+from playwright.async_api import Page, Route, async_playwright, expect
 
 pytestmark = [
     pytest.mark.usefixtures("socket_enabled"),
@@ -676,3 +676,124 @@ async def test_check_an_existing_cutter_when_haas_first_reports_its_type(
     await expect(page.get_by_role("link", name="Carbide drill")).to_contain_text(
         "4 available"
     )
+
+
+async def embedded_panel(page: Page) -> None:
+    """Load the HA panel element with the same temporary backend as standalone."""
+    await page.evaluate(
+        """token => {
+          const panel = document.createElement("ha-shop-panel");
+          panel.hass = {
+            user: {id: "operator"},
+            fetchWithAuth: (url, init) => {
+              init.headers.Authorization = "Bearer " + token;
+              return fetch(url.replace("/api/ha_shop/", "/"), init);
+            },
+          };
+          document.querySelector("ha-shop-panel").replaceWith(panel);
+        }""",
+        TOKEN,
+    )
+    await expect(page.get_by_role("button", name="Toggle sidebar")).to_be_visible()
+    await expect(page.get_by_role("link", name="Carbide drill")).to_be_visible()
+
+
+@pytest.mark.parametrize("code", [401, 403])
+async def test_denied_panel_refresh_forgets_inventory(page: Page, code: int) -> None:
+    await embedded_panel(page)
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    await expect(page.locator('[data-slot="T4"]')).to_be_visible()
+    await page.route("**/v1/machines", lambda route: route.fulfill(status=code))
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(page.locator("#problem")).to_be_visible()
+    await expect(page.locator("[data-item], [data-slot]")).to_have_count(0)
+    await expect(page.locator("#views")).to_be_hidden()
+    await expect(page.get_by_role("button", name="Connect")).to_have_count(0)
+    await page.unroute("**/v1/machines")
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(page.get_by_role("link", name="Carbide drill")).to_be_visible()
+
+
+async def test_user_switch_drops_the_old_form_and_late_save(page: Page) -> None:
+    await embedded_panel(page)
+    await page.get_by_role("searchbox").fill("DR-06")
+    await page.get_by_role("link", name="Carbide drill").click()
+    await page.get_by_role("button", name="Report broken").click()
+    await page.get_by_label("Note (optional)").fill("Private note")
+    sent, release = asyncio.Event(), asyncio.Event()
+
+    async def hold_response(route: Route) -> None:
+        response = await route.fetch()
+        sent.set()
+        await release.wait()
+        await route.fulfill(response=response)
+
+    await page.route("**/v1/inventory/bit/events", hold_response)
+    await page.get_by_role("button", name="Mark broken").click()
+    try:
+        async with asyncio.timeout(5):
+            await sent.wait()
+        await page.locator("ha-shop-panel").evaluate(
+            """panel => { panel.hass = {
+              user: {id: "other"},
+              fetchWithAuth: async () => new Response(null, {status: 403}),
+            }; }"""
+        )
+    finally:
+        release.set()
+    await expect(page.locator("#problem")).to_be_visible()
+    await expect(page.locator("#dialog")).to_be_hidden()
+    await expect(page.locator("#search")).to_have_value("")
+    await expect(page.locator("[data-item], [data-slot], #edit")).to_have_count(0)
+    await expect(page.locator("#notice")).not_to_contain_text("Carbide drill")
+
+
+async def test_history_denial_also_clears_open_details(page: Page) -> None:
+    await embedded_panel(page)
+    await page.route("**/v1/inventory/bit/events?*", lambda r: r.fulfill(status=403))
+    await page.get_by_role("link", name="Carbide drill").click()
+    await expect(page.locator("#problem")).to_be_visible()
+    await expect(page.locator("#dialog")).to_be_hidden()
+    await expect(page.locator("[data-item], #body > *, #bottom > *")).to_have_count(0)
+
+
+async def test_losing_control_reloads_read_only_access(page: Page) -> None:
+    await embedded_panel(page)
+    await page.get_by_role("link", name="Carbide drill").click()
+    await page.get_by_role("button", name="Report broken").click()
+    await page.route("**/v1/inventory/bit/events", lambda r: r.fulfill(status=403))
+    await page.route(
+        "**/v1/system",
+        lambda r: r.fulfill(json={"version": "0.3.0", "access": "reader"}),
+    )
+    await page.get_by_role("button", name="Mark broken").click()
+    await expect(page.locator("#dialog")).to_be_hidden()
+    await expect(page.get_by_text("Read only", exact=True)).to_be_visible()
+    await expect(page.get_by_role("button", name="Add item")).to_be_hidden()
+    await page.get_by_role("link", name="Carbide drill").click()
+    await expect(page.get_by_role("button", name="Report broken")).to_have_count(0)
+
+
+async def test_failed_refresh_shows_only_confirmed_pairings(page: Page) -> None:
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    paired = page.locator('[data-slot="T4"]')
+    unpaired = page.locator('[data-slot="T17"]')
+    await expect(paired).to_contain_text("In spindle")
+    await expect(unpaired).to_be_visible()
+    await page.route("**/v1/machines", lambda route: route.fulfill(status=503))
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(page.locator("#problem")).to_be_visible()
+    await expect(paired).to_contain_text("ER32 collet chuck")
+    await expect(paired).to_contain_text("Paired only")
+    await expect(page.locator("#machines")).not_to_contain_text("Online")
+    await expect(unpaired).to_have_count(0)
+    await expect(page.locator("#manual-pair")).to_have_count(0)
+    await paired.click()
+    await expect(page.get_by_role("button", name="Pair inventory")).to_have_count(0)
+    await page.get_by_role("button", name="Close").click()
+    await page.unroute("**/v1/machines")
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(paired).to_contain_text("In spindle")
+    await expect(unpaired).to_be_visible()
