@@ -169,12 +169,17 @@ async def service(
                     },
                 ),
             ]:
+                async with session.get(f"/v1/inventory/{key}") as current:
+                    etag = current.headers["ETag"]
                 async with session.post(
                     f"/v1/inventory/{key}/events",
-                    headers={"Idempotency-Key": f"act-{key}", "If-Match": '"1"'},
+                    headers={
+                        "Idempotency-Key": f"act-{key}-{action['action']}",
+                        "If-Match": etag,
+                    },
                     json={"change": action},
                 ) as response:
-                    assert response.status == 200
+                    assert response.status == 200, await response.text()
             batch = {
                 "lines": [
                     {
