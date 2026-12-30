@@ -2,7 +2,9 @@
 
 import asyncio
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -10,7 +12,7 @@ import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from playwright.async_api import Page, Route, async_playwright, expect
+from playwright.async_api import Locator, Page, Route, async_playwright, expect
 
 pytestmark = [
     pytest.mark.usefixtures("socket_enabled"),
@@ -41,6 +43,7 @@ async def collector(reported_types: dict[int, str]) -> AsyncIterator[str]:
                         "id": "mill",
                         "name": "Mill 01",
                         "available": True,
+                        "last_seen": datetime.now(UTC).isoformat(),
                         "model": "VMC",
                         "tools": {
                             "table_kind": "mill",
@@ -678,6 +681,49 @@ async def test_check_an_existing_cutter_when_haas_first_reports_its_type(
     )
 
 
+@asynccontextmanager
+async def pending_response(
+    page: Page,
+    pattern: str,
+    trigger: Locator,
+    result: Literal["unchanged", "offline", "unavailable"] = "unchanged",
+) -> AsyncGenerator[None]:
+    """Hold one real response until the operator has taken another action."""
+    sent, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def hold(route: Route) -> None:
+        nonlocal calls
+        calls += 1
+        response = await route.fetch()
+        sent.set()
+        await release.wait()
+        if result == "offline":
+            fleet = await response.json()
+            fleet["status"] = "unavailable"
+            for machine in fleet["machines"]:
+                machine.update(available=False, tools=None, table_complete=False)
+            await route.fulfill(json=fleet)
+        elif result == "unavailable":
+            await route.fulfill(status=503)
+        else:
+            await route.fulfill(response=response)
+        finished.set()
+
+    await page.route(pattern, hold)
+    try:
+        await trigger.click()
+        async with asyncio.timeout(5):
+            await sent.wait()
+        yield
+    finally:
+        release.set()
+        async with asyncio.timeout(5):
+            await finished.wait()
+        await page.unroute(pattern, hold)
+    assert calls == 1
+
+
 async def embedded_panel(page: Page) -> None:
     """Load the HA panel element with the same temporary backend as standalone."""
     await page.evaluate(
@@ -697,8 +743,6 @@ async def embedded_panel(page: Page) -> None:
     )
     await expect(page.get_by_role("button", name="Toggle sidebar")).to_be_visible()
     await expect(page.get_by_role("link", name="Carbide drill")).to_be_visible()
-    inventory = page.get_by_role("link", name="Inventory", exact=True)
-    assert (await inventory.get_attribute("href") or "").endswith("/ha-shop")
 
 
 @pytest.mark.parametrize("code", [401, 403])
@@ -716,6 +760,7 @@ async def test_denied_panel_refresh_forgets_inventory(page: Page, code: int) -> 
     await page.unroute("**/v1/machines")
     await page.get_by_role("button", name="Refresh inventory").click()
     await expect(page.get_by_role("link", name="Carbide drill")).to_be_visible()
+    assert page.url.endswith("/ha-shop")
 
 
 async def test_user_switch_drops_the_old_form_and_late_save(page: Page) -> None:
@@ -724,27 +769,14 @@ async def test_user_switch_drops_the_old_form_and_late_save(page: Page) -> None:
     await page.get_by_role("link", name="Carbide drill").click()
     await page.get_by_role("button", name="Report broken").click()
     await page.get_by_label("Note (optional)").fill("Private note")
-    sent, release = asyncio.Event(), asyncio.Event()
-
-    async def hold_response(route: Route) -> None:
-        response = await route.fetch()
-        sent.set()
-        await release.wait()
-        await route.fulfill(response=response)
-
-    await page.route("**/v1/inventory/bit/events", hold_response)
-    await page.get_by_role("button", name="Mark broken").click()
-    try:
-        async with asyncio.timeout(5):
-            await sent.wait()
+    submit = page.get_by_role("button", name="Mark broken")
+    async with pending_response(page, "**/v1/inventory/bit/events", submit):
         await page.locator("ha-shop-panel").evaluate(
             """panel => { panel.hass = {
               user: {id: "other"},
               fetchWithAuth: async () => new Response(null, {status: 403}),
             }; }"""
         )
-    finally:
-        release.set()
     await expect(page.locator("#problem")).to_be_visible()
     await expect(page.locator("#dialog")).to_be_hidden()
     await expect(page.locator("#search")).to_have_value("")
@@ -800,3 +832,69 @@ async def test_failed_refresh_shows_only_confirmed_pairings(page: Page) -> None:
     await page.get_by_role("button", name="Refresh inventory").click()
     await expect(paired).to_contain_text("In spindle")
     await expect(unpaired).to_be_visible()
+
+
+async def test_one_refresh_in_flight_even_on_a_slow_feed(page: Page) -> None:
+    await page.clock.install()
+    await embedded_panel(page)
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    refresh = page.get_by_role("button", name="Refresh inventory")
+    async with pending_response(page, "**/v1/machines", refresh, "unavailable"):
+        await page.clock.fast_forward(16000)
+    await expect(page.locator('[data-slot="T4"]')).to_contain_text("Paired only")
+    await expect(page.locator("#refresh")).to_be_enabled()
+
+
+async def test_pending_sign_in_cannot_replace_the_inflight_credential(
+    page: Page,
+) -> None:
+    await page.get_by_role("button", name="Sign out").click()
+    credential = page.get_by_label("API credential")
+    await credential.fill(TOKEN)
+    connect = page.get_by_role("button", name="Connect")
+    async with pending_response(page, "**/v1/system", connect):
+        await expect(connect).to_be_disabled()
+        await expect(credential).to_be_disabled()
+    await expect(page.get_by_role("link", name="Carbide drill")).to_be_visible()
+    await page.get_by_role("button", name="Sign out").click()
+    await expect(credential).to_be_enabled()
+    await expect(credential).to_have_value("")
+
+
+async def test_picker_cannot_outlive_the_table_that_opened_it(page: Page) -> None:
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    dialog = page.get_by_role("dialog")
+    refresh = page.get_by_role("button", name="Refresh inventory")
+    async with pending_response(page, "**/v1/machines", refresh, "offline"):
+        await page.locator('[data-slot="T17"]').click()
+        await dialog.get_by_role("option", name="Spot drill").click()
+        await expect(
+            dialog.get_by_role("button", name="Already installed")
+        ).to_be_enabled()
+    await expect(dialog.get_by_role("heading", name="Slot unavailable")).to_be_visible()
+    await expect(dialog.get_by_role("button", name="Already installed")).to_have_count(
+        0
+    )
+
+
+async def test_late_pairing_refresh_does_not_overwrite_another_edit(page: Page) -> None:
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    await page.locator('[data-slot="T17"]').click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_role("option", name="Spot drill").click()
+    await page.route("**/v1/inventory/*/events", lambda r: r.fulfill(status=409))
+    await dialog.get_by_role("button", name="Already installed").click()
+    refresh = dialog.get_by_role("button", name="Refresh", exact=True)
+    note = dialog.get_by_label("Note (optional)")
+    async with pending_response(page, "**/v1/machines", refresh):
+        await dialog.get_by_role("button", name="Close").click()
+        await expect(dialog).to_be_hidden()
+        await page.get_by_role("link", name="Inventory", exact=True).click()
+        await page.get_by_role("link", name="Carbide drill").click()
+        await dialog.get_by_role("button", name="Report broken").click()
+        await note.fill("Tip damage")
+    await expect(page.locator("#refresh")).to_be_enabled()
+    await expect(note).to_have_value("Tip damage")
