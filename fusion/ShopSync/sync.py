@@ -24,6 +24,7 @@ CUTTERS = frozenset(
         "end_mill",
         "face_mill",
         "chamfer_mill",
+        "thread_mill",
         "tap",
         "reamer",
         "insert",

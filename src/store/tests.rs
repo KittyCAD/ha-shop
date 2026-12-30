@@ -574,3 +574,29 @@ async fn changing_tools_flags_pairs_without_moving_stock_and_deleted_machines_do
     );
     assert!(matches!(store.tools("mill").await, Err(NotFound)));
 }
+#[tokio::test]
+async fn bench_tools_and_sets_can_break_but_cannot_occupy_a_tool_number() {
+    let (_dir, store) = setup().await;
+    for (key, kind) in [
+        ("wrench", Kind::HandTool),
+        ("driver", Kind::PowerTool),
+        ("caliper", Kind::MeasuringTool),
+        ("kit", Kind::ToolSet),
+        ("stud", Kind::Accessory),
+    ] {
+        let mut item = create(&store, key, kind, 1).await;
+        assert!(matches!(
+            item.apply(&install("mill", "T2")),
+            Err(Invalid(_))
+        ));
+        assert!(item.mounts.is_empty());
+        assert_eq!(item.stock.available, 1);
+        let broken = act(&store, &item, &format!("broke-{key}"), broken())
+            .await
+            .unwrap();
+        assert_eq!((broken.stock.broken, broken.stock.available), (1, 0));
+    }
+    let mut mill = create(&store, "thread", Kind::ThreadMill, 1).await;
+    mill.apply(&install("mill", "T2")).unwrap();
+    assert_eq!(mill.mounts[0].slot, "T2");
+}

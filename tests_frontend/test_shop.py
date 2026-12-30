@@ -289,6 +289,18 @@ async def test_search_break_undo_and_count(page: Page) -> None:
     await expect(page.locator('[data-item^="ramp-"] .free strong')).to_have_text("3")
 
 
+async def test_search_preserves_unchanged_tool_previews(page: Page) -> None:
+    row = page.locator('[data-item="bit"]')
+    preview = await row.locator(".kit-preview svg").element_handle()
+    assert preview is not None
+    await page.get_by_role("searchbox").fill("dr-06")
+    await expect(page.locator("[data-item]")).to_have_count(1)
+    assert await preview.evaluate("svg => svg.isConnected")
+    await page.get_by_role("searchbox").clear()
+    await expect(page.locator('[data-item="taper"]')).to_be_visible()
+    assert await preview.evaluate("svg => svg.isConnected")
+
+
 async def test_manual_entry_deep_link_and_session_isolation(page: Page) -> None:
     await page.get_by_role("button", name="Add item").click()
     dialog = page.get_by_role("dialog")

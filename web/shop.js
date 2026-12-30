@@ -26,6 +26,7 @@ const kinds = {
   end_mill: "End mill",
   face_mill: "Face mill",
   chamfer_mill: "Chamfer mill",
+  thread_mill: "Thread mill",
   tap: "Tap",
   reamer: "Reamer",
   insert: "Insert",
@@ -36,6 +37,11 @@ const kinds = {
   jaw: "Jaw",
   plate: "Plate",
   fixture: "Fixture",
+  hand_tool: "Hand tool",
+  power_tool: "Power tool",
+  measuring_tool: "Measuring tool",
+  tool_set: "Tool set",
+  accessory: "Accessory",
   consumable: "Consumable",
   assembly: "Assembly",
   other: "Other",
@@ -61,6 +67,7 @@ function glyph(kind) {
       tap: "drill",
       face_mill: "end_mill",
       chamfer_mill: "end_mill",
+      thread_mill: "end_mill",
       collet: "holder",
       extension: "holder",
       jaw: "vise",
@@ -220,6 +227,7 @@ class ShopPanel extends HTMLElement {
   #auth = false;
   #generation = 0;
   #items = [];
+  #cards = new Map();
   #active = "all";
   #role = "reader";
   #busy = false;
@@ -253,6 +261,7 @@ class ShopPanel extends HTMLElement {
 
   disconnectedCallback() {
     this.#started = false;
+    this.#cards.clear();
     this.#auth = false;
     this.#token = null;
     this.#generation++;
@@ -434,6 +443,7 @@ class ShopPanel extends HTMLElement {
     this.#auth = false;
     this.#pending = null;
     this.#items = [];
+    this.#cards.clear();
     this.#fleet = { status: "not_connected", machines: [] };
     this.#get("views").hidden = this.#get("machines").hidden = true;
     this.#get("machines").replaceChildren();
@@ -527,6 +537,9 @@ class ShopPanel extends HTMLElement {
         JSON.stringify(fleet) !== JSON.stringify(this.#fleet);
       this.#fleet = fleet;
       this.cursor = snapshot.cursor;
+      const live = new Set(snapshot.items.map((i) => i.id));
+      for (const id of this.#cards.keys())
+        if (!live.has(id)) this.#cards.delete(id);
       this.#items = snapshot.items.sort(
         (a, b) =>
           a.product.name.localeCompare(b.product.name, undefined, {
@@ -624,7 +637,16 @@ class ShopPanel extends HTMLElement {
       items.length + (items.length === 1 ? " item" : " items");
     const focused = this.#root.activeElement?.dataset.item;
     const rows = this.#get("rows");
-    rows.replaceChildren(...items.map((i) => this.#row(i)));
+    // Like Maintenance's equipment gallery, retain the link and illustration
+    // when a filter or a telemetry refresh leaves a card unchanged.
+    const wanted = new Set(items.map((i) => i.id));
+    for (const link of [...rows.children])
+      if (!wanted.has(link.dataset.item)) link.remove();
+    items.forEach((item, index) => {
+      const card = this.#row(item);
+      const current = rows.children[index];
+      if (current !== card) rows.insertBefore(card, current ?? null);
+    });
     if (focused)
       (this.#link(focused) ?? this.#get("search")).focus({
         preventScroll: true,
@@ -658,6 +680,15 @@ class ShopPanel extends HTMLElement {
 
   #row(item) {
     const { stock: s, product: p } = item;
+    const position = item.mounts[0];
+    const machine = position
+      ? (this.#fleet.machines.find((m) => m.id === position.machine_id)?.name ??
+        position.machine_id)
+      : null;
+    const cached = this.#cards.get(item.id);
+    if (cached?.revision === item.revision && cached.machine === machine)
+      return cached.card;
+    cached?.card.remove();
     const card = equipmentCard(
       this.#nav,
       "/item/" + item.id,
@@ -679,17 +710,13 @@ class ShopPanel extends HTMLElement {
     if (s.details.location)
       stock.append(document.createTextNode(s.details.location));
     if (stock.textContent) copy.append(stock);
-    if (item.mounts.length) {
-      const position = item.mounts[0];
-      const name =
-        this.#fleet.machines.find((m) => m.id === position.machine_id)?.name ??
-        position.machine_id;
+    if (position) {
       copy.append(
         el(
           "span",
           "equipment-card-meta",
           join(
-            name,
+            machine,
             position.slot,
             item.mounts.length > 1 ? "+" + (item.mounts.length - 1) : "",
           ),
@@ -709,6 +736,7 @@ class ShopPanel extends HTMLElement {
         badges.append(createStatusBadge("Reorder", "info"));
     }
     if (badges.childElementCount) card.append(badges);
+    this.#cards.set(item.id, { revision: item.revision, machine, card });
     return card;
   }
 

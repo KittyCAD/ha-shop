@@ -227,53 +227,54 @@ fn ramp<T: DeserializeOwned>(
 
 fn supplier(name: &str, extra: &[String]) -> bool {
     let name = name.to_lowercase();
-    [
-        "lang technik",
-        "lang technovation",
-        "haas tooling",
-        "haas automation",
-        "haas tool",
-        "msc industrial",
-        "industrial supply",
-        "mscdirect",
-        "mcmaster",
-        "grainger",
-        "harvey tool",
-        "helical solutions",
-        "sandvik",
-        "kennametal",
-        "iscar",
-        "maritool",
-        "shars",
-        "tormach",
-        "travers tool",
-        "ab tools",
-        "datron",
-        "guhring",
-        "haimer",
-        "hennig",
-        "lyndex",
-        "glacern",
-        "schunk",
-        "5th axis",
-        "auto cribs",
-        "machine shop",
-        "machine tools",
-        "machining",
-        "shop tool",
-        "workholding",
-        "cutting tool",
-        "tooling",
-        "cnc shop",
-        "harbor freight",
-        "littlemachineshop",
-        "osg usa",
-        "orange vise",
-        "kurt workholding",
-        "seco tools",
-    ]
-    .into_iter()
-    .any(|s| name.contains(s))
+    name.trim() == "msc"
+        || [
+            "lang technik",
+            "lang technovation",
+            "haas tooling",
+            "haas automation",
+            "haas tool",
+            "msc industrial",
+            "industrial supply",
+            "mscdirect",
+            "mcmaster",
+            "grainger",
+            "harvey tool",
+            "helical solutions",
+            "sandvik",
+            "kennametal",
+            "iscar",
+            "maritool",
+            "shars",
+            "tormach",
+            "travers tool",
+            "ab tools",
+            "datron",
+            "guhring",
+            "haimer",
+            "hennig",
+            "lyndex",
+            "glacern",
+            "schunk",
+            "5th axis",
+            "auto cribs",
+            "machine shop",
+            "machine tools",
+            "machining",
+            "shop tool",
+            "workholding",
+            "cutting tool",
+            "tooling",
+            "cnc shop",
+            "harbor freight",
+            "littlemachineshop",
+            "osg usa",
+            "orange vise",
+            "kurt workholding",
+            "seco tools",
+        ]
+        .into_iter()
+        .any(|s| name.contains(s))
         || extra
             .iter()
             .any(|s| !s.trim().is_empty() && name.contains(&s.trim().to_lowercase()))
@@ -290,8 +291,122 @@ fn classify(label: &str) -> Kind {
             .join(" ")
     );
     let has = |term: &str| words.contains(&format!(" {term} "));
+    // These compound names have a different role than the nouns in them.
+    // A tap wrench is not a tap and a tool set never goes into one pocket.
     for (kind, terms) in [
-        (Kind::Jaw, &["jaw", "jaws", "topjaw", "softjaws"][..]),
+        (Kind::Vise, &["vise base"][..]),
+        (
+            Kind::Fixture,
+            &[
+                "clamping stud",
+                "clamping studs",
+                "spacer studs",
+                "workpiece end stop",
+                "workpiece stop",
+                "boring ring",
+                "parallel set",
+                "set of parallels",
+                "setup blocks",
+                "t slot nut",
+            ],
+        ),
+        (
+            Kind::MeasuringTool,
+            &[
+                "caliper",
+                "calipers",
+                "micrometer",
+                "micrometers",
+                "pin gauge",
+                "pin gage",
+                "plug gauge",
+                "plug gage",
+                "ring gauge",
+                "indicator holder",
+                "dial indicator",
+                "test indicator",
+                "combination square",
+                "ruler",
+                "tape measure",
+                "angle block",
+            ],
+        ),
+        (
+            Kind::ToolSet,
+            &[
+                "drill set",
+                "drill bit set",
+                "bit set",
+                "collet set",
+                "collet kit",
+                "toolholder kit",
+                "tooling starter kit",
+                "tool set",
+                "wrench set",
+                "hex key set",
+                "file set",
+                "socket set",
+                "screwdriver set",
+                "tool kit",
+            ],
+        ),
+        (
+            Kind::PowerTool,
+            &[
+                "cordless drill",
+                "power drill",
+                "hammer drill",
+                "drill driver",
+                "impact driver",
+                "angle grinder",
+                "soldering iron",
+                "chop saw",
+                "ultrasonic cleaner",
+                "power saw",
+                "circular saw",
+                "jigsaw",
+            ],
+        ),
+        (
+            Kind::HandTool,
+            &[
+                "wrench",
+                "wrenches",
+                "pliers",
+                "crimper",
+                "screwdriver",
+                "snips",
+                "mallet",
+                "scriber",
+                "center punch",
+                "punch down tool",
+                "wire cutters",
+                "tube cutter",
+                "scissors",
+                "deburr tool",
+                "deburring tool",
+                "hex key",
+                "grease gun",
+                "caulk gun",
+            ],
+        ),
+        (
+            Kind::Accessory,
+            &[
+                "feeder roll",
+                "insert screw",
+                "pull stud",
+                "pull studs",
+                "replacement stylus",
+                "chip clearing fan",
+                "chuck support",
+                "reduction sleeve",
+                "tool cabinet",
+                "pegboard",
+                "coolant tank",
+            ],
+        ),
+        (Kind::Jaw, &["jaw", "jaws", "topjaw", "softjaws"]),
         (
             Kind::Plate,
             &[
@@ -308,11 +423,15 @@ fn classify(label: &str) -> Kind {
             &[
                 "fixture",
                 "workholding",
-                "clamping stud",
                 "clamping spigot",
                 "clamping device",
             ],
         ),
+        (
+            Kind::Extension,
+            &["tool extension", "extended collet chuck"],
+        ),
+        (Kind::Collet, &["chuck collet"]),
         (
             Kind::Holder,
             &[
@@ -325,7 +444,6 @@ fn classify(label: &str) -> Kind {
             ],
         ),
         (Kind::Collet, &["collet", "collets"]),
-        (Kind::Extension, &["tool extension"]),
         (Kind::Insert, &["insert", "inserts"]),
         (Kind::Reamer, &["reamer", "reamers"]),
         (Kind::Tap, &["tap", "taps"]),
@@ -335,7 +453,16 @@ fn classify(label: &str) -> Kind {
         ),
         (Kind::Drill, &["drill", "drills", "drillbit", "drillbits"]),
         (Kind::FaceMill, &["face mill", "facemill", "shell mill"]),
-        (Kind::ChamferMill, &["chamfer mill", "chamfermill"]),
+        (Kind::ThreadMill, &["thread mill", "threadmill"]),
+        (
+            Kind::ChamferMill,
+            &[
+                "chamfer mill",
+                "chamfermill",
+                "chamfer end mill",
+                "chamfering end mill",
+            ],
+        ),
         (
             Kind::EndMill,
             &["endmill", "end mill", "endmills", "end mills", "ball nose"],
@@ -352,7 +479,13 @@ fn classify(label: &str) -> Kind {
     Kind::Other
 }
 fn clean(value: Option<String>, maximum: usize) -> Option<String> {
-    let s = value?.split_whitespace().collect::<Vec<_>>().join(" ");
+    // Legacy receipt OCR sometimes exposes the Windows-1252 trademark byte
+    // as U+0099. Normalize just that mark; reject other control characters.
+    let s = value?
+        .replace('\u{99}', "™")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     (!s.is_empty()
         && s.len() <= maximum
         && !s.contains(['@', '$', '€', '£'])
@@ -373,6 +506,7 @@ fn candidate(receipt: &str, index: usize, line: Line, known_supplier: bool) -> O
     let normalized = name.to_lowercase();
     if [
         "ship",
+        "shipping",
         "handling",
         "sales tax",
         "tax",
@@ -394,13 +528,17 @@ fn candidate(receipt: &str, index: usize, line: Line, known_supplier: bool) -> O
         "customer",
         "balance",
         "fee",
+        "fees",
         "surcharge",
-        "duty ",
-        "tariff ",
+        "duty",
+        "tariff",
     ]
     .iter()
-    .any(|s| normalized.starts_with(s))
-    {
+    .any(|s| {
+        normalized
+            .strip_prefix(s)
+            .is_some_and(|rest| rest.chars().next().is_none_or(|ch| !ch.is_alphanumeric()))
+    }) {
         return None;
     }
     let kind = classify(&name);
