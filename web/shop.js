@@ -273,7 +273,6 @@ class ShopPanel extends HTMLElement {
   #toolbar;
   #returnTo = "/";
   #fleet = { status: "not_connected", machines: [] };
-  #pending;
   #standalone;
 
   set hass(hass) {
@@ -284,7 +283,7 @@ class ShopPanel extends HTMLElement {
     if (typeof dark === "boolean") this.dataset.theme = dark ? "dark" : "light";
     if (!this.#started || this.#standalone || previous === this.#userId) return;
     if (previous) this.#signOut();
-    if (this.#userId) this.#connect();
+    if (this.#userId) this.#refresh(true);
   }
 
   connectedCallback() {
@@ -462,14 +461,16 @@ class ShopPanel extends HTMLElement {
     this.#nav.start();
     this.#get("login").onsubmit = (event) => {
       event.preventDefault();
+      if (!this.#standalone || this.#auth || this.#get("refresh").disabled)
+        return;
       const control = this.#get("login").elements.credential;
       this.#token = control.value.trim();
       control.value = "";
-      this.#connect();
+      this.#refresh(true);
     };
     this.#started = true;
     if (this.#standalone) this.#get("login").hidden = false;
-    else if (this.#userId) this.#connect();
+    else if (this.#userId) this.#refresh(true);
     this.#timer = setInterval(() => {
       if (this.#auth && !dialog.open && !document.hidden && !this.#busy)
         this.#refresh(false);
@@ -480,7 +481,6 @@ class ShopPanel extends HTMLElement {
     this.#generation++;
     this.#token = null;
     this.#auth = false;
-    this.#pending = null;
     this.#busy = false;
     this.#opener = null;
     this.#returnTo = "/";
@@ -501,7 +501,7 @@ class ShopPanel extends HTMLElement {
     this.#get("login").hidden = !this.#standalone;
     this.#get("rows").replaceChildren();
     this.#get("close").disabled = false;
-    setButtonBusy(this.#get("refresh"), false);
+    this.#setRefreshing(false);
     this.#get("dialog").close();
     this.#get("body").replaceChildren();
     this.#get("bottom").replaceChildren();
@@ -574,27 +574,43 @@ class ShopPanel extends HTMLElement {
     return response.json();
   }
 
-  async #connect() {
-    if (this.#pending || this.#auth) return;
-    const pending = this.#refresh(true);
-    this.#pending = pending;
-    try {
-      await pending;
-    } finally {
-      if (this.#pending === pending) this.#pending = null;
+  #setRefreshing(busy) {
+    setButtonBusy(this.#get("refresh"), busy);
+    if (this.#standalone) {
+      const login = this.#get("login");
+      login.elements.credential.disabled = busy;
+      setButtonBusy(login.querySelector("button"), busy);
     }
   }
 
+  // A refresh can finish just after the operator opens a dialog. Invalidate
+  // stale machine choices, not another machine's pairing or an unrelated edit.
+  #refreshRoute(previous, force = false) {
+    if (force || !this.#get("dialog").open) return this.#showRoute();
+    const edit = this.#get("edit");
+    if (edit && !edit.hasAttribute("data-pairing")) return;
+    const id = edit?.dataset.pairing;
+    const relevant = (fleet) =>
+      id ? fleet.machines.find((m) => m.id === id) : fleet.machines;
+    if (
+      previous.status !== this.#fleet.status ||
+      JSON.stringify(relevant(previous)) !==
+        JSON.stringify(relevant(this.#fleet))
+    )
+      this.#showRoute();
+  }
+
   async #refresh(announce) {
+    // A timer tick must not supersede a slower request or its access denial.
     if (
       !(this.#standalone ? this.#token : this.#userId) ||
       this.#busy ||
-      !this.#started
+      !this.#started ||
+      this.#get("refresh").disabled
     )
       return;
     const generation = ++this.#generation;
-    const refresh = this.#get("refresh");
-    setButtonBusy(refresh, true);
+    this.#setRefreshing(true);
     this.#get("problem").hidden = true;
     try {
       const [info, snapshot, fleet] = await Promise.all([
@@ -605,11 +621,12 @@ class ShopPanel extends HTMLElement {
       if (generation !== this.#generation || !this.isConnected) return;
       const first = !this.#auth;
       const accessChanged = info.access !== this.#role;
+      const previous = this.#fleet;
       const changed =
         snapshot.cursor !== this.cursor ||
         first ||
         accessChanged ||
-        JSON.stringify(fleet) !== JSON.stringify(this.#fleet);
+        JSON.stringify(fleet) !== JSON.stringify(previous);
       this.#fleet = fleet;
       this.cursor = snapshot.cursor;
       const live = new Set(snapshot.items.map((i) => i.id));
@@ -631,33 +648,27 @@ class ShopPanel extends HTMLElement {
         this.#role === "reader" ? "Read only" : "Connected",
         "ok",
       );
-      if (changed) this.#render();
-      if (first || accessChanged || (changed && !this.#get("dialog").open))
-        this.#showRoute();
+      if (changed) {
+        this.#render();
+        this.#refreshRoute(previous, first || accessChanged);
+      }
       if (announce && !first)
         setNotice(this.#get("notice"), "Inventory refreshed.");
       else if (first) setNotice(this.#get("notice"), "");
     } catch (error) {
       if (generation !== this.#generation) return;
       if (this.#fleet.status === "current") {
+        const previous = this.#fleet;
         this.#fleet = {
           status: "unavailable",
-          machines: this.#fleet.machines.map((m) => ({
+          machines: previous.machines.map((m) => ({
             ...m,
             available: false,
             tools: null,
             table_complete: false,
           })),
         };
-        // A refresh may have started just before a dialog opened. Invalidate
-        // live choices, without throwing away an unrelated edit in progress.
-        const edit = this.#get("edit");
-        if (
-          !this.#get("dialog").open ||
-          !edit ||
-          edit.hasAttribute("data-pairing")
-        )
-          this.#showRoute();
+        this.#refreshRoute(previous);
       }
       this.#shell.setStatus("Unavailable", "error");
       const problem = this.#get("problem");
@@ -666,7 +677,7 @@ class ShopPanel extends HTMLElement {
         (this.#auth ? " Showing the last saved results." : "");
       problem.hidden = false;
     } finally {
-      if (generation === this.#generation) setButtonBusy(refresh, false);
+      if (generation === this.#generation) this.#setRefreshing(false);
     }
   }
 
@@ -1043,7 +1054,7 @@ class ShopPanel extends HTMLElement {
         notice: join(machine.name, slot.slot, "Cutter confirmed") + ".",
       }),
     );
-    form.dataset.pairing = "";
+    form.dataset.pairing = machine.id;
     form.append(
       el("strong", "wide", "Is this cutter still installed?"),
       el("p", "wide", join(slot.cutter.product.name, partDetails(slot.cutter))),
@@ -1251,7 +1262,7 @@ class ShopPanel extends HTMLElement {
         };
       },
     );
-    form.dataset.pairing = "";
+    form.dataset.pairing = machine?.id ?? "";
     const actions = this.#get("bottom").querySelector(".actions");
     const submit = actions.querySelector('button[type="submit"]');
     // Close is always in the heading. Never swap a Cancel touch target
@@ -1432,6 +1443,7 @@ class ShopPanel extends HTMLElement {
       });
       selector.onchange = () => {
         target = machines.find((m) => m.id === selector.value);
+        form.dataset.pairing = target?.id ?? "";
         choosePosition();
       };
     } else if (item) controls.hidden = true;
@@ -1761,7 +1773,7 @@ class ShopPanel extends HTMLElement {
       if (request.revision) headers["If-Match"] = '"' + request.revision + '"';
       this.#busy = true;
       const generation = ++this.#generation;
-      setButtonBusy(this.#get("refresh"), false);
+      this.#setRefreshing(false);
       error.hidden = true;
       cancel.disabled = this.#get("close").disabled = true;
       form.inert = actions.inert = true;
@@ -1784,7 +1796,8 @@ class ShopPanel extends HTMLElement {
           error.append(
             button("Refresh", async () => {
               await this.#refresh(false);
-              this.#showRoute();
+              if (this.#get("edit") === form && this.#get("dialog").open)
+                this.#showRoute();
             }),
           );
         }
