@@ -898,3 +898,56 @@ async def test_late_pairing_refresh_does_not_overwrite_another_edit(page: Page) 
         await note.fill("Tip damage")
     await expect(page.locator("#refresh")).to_be_enabled()
     await expect(note).to_have_value("Tip damage")
+
+
+async def test_back_during_a_save_preserves_the_next_edit(page: Page) -> None:
+    await page.get_by_role("link", name="Carbide drill").click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_role("button", name="Report broken").click()
+    note = dialog.get_by_label("Note (optional)")
+    submit = dialog.get_by_role("button", name="Mark broken")
+    async with pending_response(page, "**/v1/inventory/bit/events", submit):
+        await page.go_back()
+        await expect(dialog).to_be_hidden()
+        await page.get_by_role("link", name="Square end mill").click()
+        await dialog.get_by_role("button", name="Report broken").click()
+        await note.fill("Chipped flute")
+    await expect(page.locator('[data-item="bit"]')).to_contain_text("1 broken")
+    await expect(note).to_have_value("Chipped flute")
+    await expect(submit).to_be_enabled()
+
+
+async def test_delayed_inventory_refresh_drops_a_removed_holder(
+    service: str, page: Page
+) -> None:
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    # A second operator removes the holder, with no change to Haas telemetry.
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as session:
+        async with session.get("/v1/inventory/taper") as current:
+            etag = current.headers["ETag"]
+        async with session.post(
+            "/v1/inventory/taper/events",
+            headers={"Idempotency-Key": "remove-holder", "If-Match": etag},
+            json={
+                "change": {
+                    "action": "remove",
+                    "mount": {"machine_id": "mill", "slot": "T4"},
+                }
+            },
+        ) as response:
+            assert response.status == 200, await response.text()
+    refresh = page.get_by_role("button", name="Refresh inventory")
+    dialog = page.get_by_role("dialog")
+    holder = dialog.get_by_text("With ER32 collet chuck")
+    async with pending_response(page, "**/v1/inventory?*", refresh):
+        await page.locator('[data-slot="T4"]').click()
+        await dialog.get_by_role("button", name="Pair inventory").click()
+        await dialog.get_by_role("option", name="Carbide drill").click()
+        await expect(holder).to_be_visible()
+    await expect(page.locator("#refresh")).to_be_enabled()
+    await expect(holder).to_have_count(0)
+    await dialog.get_by_role("option", name="Carbide drill").click()
+    await expect(dialog.get_by_text("Schematic · Not to scale")).to_be_visible()
