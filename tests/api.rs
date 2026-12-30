@@ -36,6 +36,8 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
     for path in [
         "/",
         "/assets/shop.js",
+        "/assets/assembly.js",
+        "/assets/machines.js",
         "/assets/kit.js",
         "/assets/shop.css",
         "/assets/kit.css",
@@ -52,6 +54,7 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
         "summary",
         "system",
         "products/example",
+        "machines",
         "machines/example/tools",
         "changes",
     ] {
@@ -64,6 +67,66 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
         assert_eq!(response.status(), 401);
     }
     let request = json!({"id":"mill","product":{"id":"mill","name":"Sample mill","kind":"machine"},"quantity":1});
+    let illegal = client
+        .post(&inventory)
+        .bearer_auth(bridge)
+        .json(&request)
+        .header("x-shop-actor", "ha:test")
+        .header("idempotency-key", "nomachine")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(illegal.status(), 400);
+    let report = json!({"machines":[{"id":"acme","name":"Sample","available":false}]});
+    let url = format!("{root}/v1/machines");
+    for method in [
+        reqwest::Method::POST,
+        reqwest::Method::PUT,
+        reqwest::Method::DELETE,
+    ] {
+        let response = client
+            .request(method, &url)
+            .bearer_auth(bridge)
+            .json(&report)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 405);
+    }
+    let relay = format!("{root}/v1/internal/haas");
+    assert_eq!(
+        client
+            .post(&relay)
+            .bearer_auth(reader)
+            .json(&report)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .post(&relay)
+            .bearer_auth(bridge)
+            .json(&report)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let fleet = client
+        .get(&url)
+        .bearer_auth(reader)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(fleet["machines"][0]["id"], "acme");
+    let request = json!({"id":"mill","product":{"id":"mill","name":"Sample end mill","kind":"end_mill"},"quantity":1});
     let add = || client.post(&inventory).bearer_auth(bridge).json(&request);
     assert_eq!(
         add()

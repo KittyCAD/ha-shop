@@ -23,7 +23,7 @@ _FILTER = {
     "include_retired",
 }
 _ROUTES = (
-    (re.compile("system|summary"), {"GET"}, set()),
+    (re.compile("system|summary|machines"), {"GET"}, set()),
     (re.compile("inventory"), {"GET", "POST"}, _FILTER),
     (re.compile(rf"(?:inventory|products)/{_ID}"), {"GET"}, set()),
     (re.compile(rf"inventory/{_ID}/product"), {"PUT"}, set()),

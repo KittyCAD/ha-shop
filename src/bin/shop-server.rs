@@ -22,6 +22,14 @@ struct Options {
     /// Separate HA bridge credential. Bridge writes require a verified HA actor.
     #[arg(long, env = "SHOP_BRIDGE_TOKEN_FILE")]
     bridge_token_file: Option<PathBuf>,
+    /// Read the Haas Stats collector directly instead of through the HA integration.
+    #[arg(long, env = "SHOP_HAAS_URL")]
+    haas_url: Option<String>,
+    #[arg(long, env = "SHOP_HAAS_TOKEN_FILE", requires = "haas_url")]
+    haas_token_file: Option<PathBuf>,
+    /// Check the database through the running server's local health endpoint.
+    #[arg(long)]
+    health_check: bool,
     /// Generate the OpenAPI schema offline without opening the database.
     #[arg(long)]
     openapi: Option<PathBuf>,
@@ -37,10 +45,38 @@ async fn main() -> Result<()> {
         )?;
         return Ok(());
     }
+    if options.health_check {
+        let url = format!("http://127.0.0.1:{}/health", options.bind.port());
+        let response = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+            .get(url)
+            .send()
+            .await?;
+        anyhow::ensure!(
+            response.status() == reqwest::StatusCode::OK
+                && response.json::<String>().await? == "ok",
+            "unhealthy server"
+        );
+        return Ok(());
+    }
     let supervisor = Supervisor::from_environment("ha_shop", ProxyPolicy::Direct)?;
-    let store = Store::open(&options.database)
+    let mut store = Store::open(&options.database)
         .await
         .context("open shop database")?;
+    let collector = if let Some(origin) = options.haas_url {
+        let token = options
+            .haas_token_file
+            .map(std::fs::read_to_string)
+            .transpose()
+            .context("read Haas Stats credential")?
+            .map(|s| s.trim().to_owned());
+        Some(store.directory_mut().connect(&origin, token)?)
+    } else {
+        None
+    };
     let mut ctx = api::Context::new(store.clone());
     if let Some(path) = options.bridge_token_file {
         let token = std::fs::read_to_string(path).context("read bridge credential file")?;
@@ -103,6 +139,9 @@ async fn main() -> Result<()> {
     }
     #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
+    if let Some(task) = collector {
+        task.abort();
+    }
     if let Some(task) = discovery {
         task.abort();
     }

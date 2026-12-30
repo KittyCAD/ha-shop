@@ -8,6 +8,8 @@ from typing import Literal
 
 import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 from playwright.async_api import Page, async_playwright, expect
 
 pytestmark = [
@@ -21,7 +23,61 @@ TOKEN = "fictional-inventory-operator-fixture-only"
 
 
 @pytest.fixture
-async def service(tmp_path: Path, unused_tcp_port: int) -> AsyncIterator[str]:
+async def collector() -> AsyncIterator[str]:
+    async def read(request: web.Request) -> web.Response:
+        assert (
+            request.path == "/v1/telemetry" and "Authorization" not in request.headers
+        )
+        return web.json_response(
+            {
+                "version": "0.3.0",
+                "machines": [
+                    {
+                        "id": "mill",
+                        "name": "Mill 01",
+                        "available": True,
+                        "model": "VMC",
+                        "tools": {
+                            "table_kind": "mill",
+                            "station_count": 24,
+                            "raw_slot_count": 24,
+                            "unassigned_tool_count": 20,
+                            "tools": [
+                                {
+                                    "tool_id": str(number),
+                                    "pocket": pocket,
+                                    "state": "in_pocket" if pocket else "active",
+                                    "tool_type": kind,
+                                }
+                                for number, pocket, kind in [
+                                    (4, 0, "Drill"),
+                                    (5, 7, "End mill"),
+                                    (12, 1, None),
+                                    (17, 6, "Spot drill"),
+                                ]
+                            ],
+                        },
+                    },
+                    {
+                        "id": "lathe",
+                        "name": "Lathe 02",
+                        "available": False,
+                        "model": "Lathe",
+                    },
+                ],
+            }
+        )
+
+    app = web.Application()
+    app.router.add_get("/v1/telemetry", read)
+    async with TestServer(app) as server:
+        yield str(server.make_url("/"))
+
+
+@pytest.fixture
+async def service(
+    tmp_path: Path, unused_tcp_port: int, collector: str
+) -> AsyncIterator[str]:
     origin = f"http://127.0.0.1:{unused_tcp_port}"
     child = await asyncio.create_subprocess_exec(
         "target/debug/shop-server",
@@ -29,7 +85,7 @@ async def service(tmp_path: Path, unused_tcp_port: int) -> AsyncIterator[str]:
         f"127.0.0.1:{unused_tcp_port}",
         "--database",
         str(tmp_path / "shop.db"),
-        env={"SHOP_TOKEN": TOKEN},
+        env={"SHOP_TOKEN": TOKEN, "SHOP_HAAS_URL": collector},
     )
     try:
         async with aiohttp.ClientSession(
@@ -40,7 +96,10 @@ async def service(tmp_path: Path, unused_tcp_port: int) -> AsyncIterator[str]:
                     try:
                         async with session.get("/health") as response:
                             assert response.status == 200
-                            break
+                            machines = await (await session.get("/v1/machines")).json()
+                            if machines["machines"]:
+                                break
+                            await asyncio.sleep(0.05)
                     except aiohttp.ClientError:
                         assert child.returncode is None
                         await asyncio.sleep(0.05)
@@ -55,7 +114,6 @@ async def service(tmp_path: Path, unused_tcp_port: int) -> AsyncIterator[str]:
                     4,
                 ),
                 ("taper", "holder", "ER32 collet chuck", "Acme", "H-120", "Rack B", 1),
-                ("mill", "machine", "Mill 01", "Acme", "VMC-1", "Shop floor", 1),
                 (
                     "vise",
                     "vise",
@@ -103,6 +161,13 @@ async def service(tmp_path: Path, unused_tcp_port: int) -> AsyncIterator[str]:
                     },
                 ),
                 ("cut", {"action": "break"}),
+                (
+                    "cut",
+                    {
+                        "action": "install",
+                        "mount": {"machine_id": "mill", "slot": "T5"},
+                    },
+                ),
             ]:
                 async with session.post(
                     f"/v1/inventory/{key}/events",
@@ -170,7 +235,7 @@ async def test_layout_and_keyboard(
     assert await page.locator("ha-shop-panel").evaluate(
         "el => el.scrollWidth <= el.clientWidth"
     )
-    for selector in ("header", ".tools", ".record"):
+    for selector in ("header", ".kit-filter-toolbar", ".equipment-card"):
         assert await page.locator(selector).evaluate_all(
             "nodes => nodes.every(el => el.scrollWidth <= el.clientWidth + 1)"
         )
@@ -208,13 +273,13 @@ async def test_search_break_undo_and_count(page: Page) -> None:
     await page.get_by_role("button", name="Undo", exact=True).click()
     await expect(row).not_to_contain_text("1 broken")
     await page.get_by_role("searchbox").clear()
-    await page.get_by_role("button", name="Needs count").click()
+    await page.get_by_label("Status", exact=True).select_option("count")
     await page.get_by_role("link", name="Spot drill").click()
     await page.get_by_role("button", name="Confirm count").click()
     await page.get_by_label("Usable spares counted").fill("3")
     await page.get_by_role("button", name="Save count").click()
     await expect(page.get_by_text("No matching items")).to_be_visible()
-    await page.get_by_role("button", name="Clear filters").click()
+    await page.get_by_role("button", name="Clear filters").first.click()
     await expect(page.locator('[data-item^="ramp-"] .free strong')).to_have_text("3")
 
 
@@ -222,6 +287,7 @@ async def test_manual_entry_deep_link_and_session_isolation(page: Page) -> None:
     await page.get_by_role("button", name="Add item").click()
     dialog = page.get_by_role("dialog")
     await dialog.get_by_label("Name", exact=True).fill("Sample drill <b>titanium</b>")
+    assert await dialog.locator('option[value="machine"]').count() == 0
     await dialog.get_by_label("Type").select_option("drill")
     await dialog.get_by_label("Inventory ID").fill("sample-01")
     await dialog.get_by_role("button", name="Add item").click()
@@ -237,3 +303,63 @@ async def test_manual_entry_deep_link_and_session_isolation(page: Page) -> None:
     await dialog.get_by_role("button", name="Close").click()
     await page.get_by_role("button", name="Sign out").click()
     await expect(row).to_have_count(0)
+
+
+@pytest.mark.parametrize(
+    "width,height", [(320, 720), (390, 844), (844, 390), (1280, 900)]
+)
+@pytest.mark.parametrize("theme", ["light", "dark"])
+async def test_live_slot_pairing_and_break(
+    page: Page, width: int, height: int, theme: Literal["light", "dark"]
+) -> None:
+    await page.set_viewport_size({"width": width, "height": height})
+    await page.emulate_media(color_scheme=theme)
+    folder = Path("artifacts/ui")
+    await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
+    path = folder / f"{width}-{theme}"
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await expect(page.get_by_role("button", name="Add item")).to_be_hidden()
+    await page.get_by_role("link", name="Mill 01").click()
+    slot = page.locator('[data-slot="T4"]')
+    await expect(slot).to_contain_text("In spindle")
+    await expect(page.locator('[data-slot="T5"]')).to_contain_text("Pocket 7")
+    await slot.click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_role("button", name="Pair inventory").click()
+    await dialog.get_by_role("combobox").fill("DR-06")
+    await dialog.get_by_role("option", name="Carbide drill").click()
+    await expect(dialog.get_by_role("img", name="Preview assembly")).to_be_visible()
+    await dialog.get_by_role("button", name="Pair", exact=True).click()
+    await expect(dialog).to_be_hidden()
+    await expect(slot).to_contain_text("Carbide drill")
+    await page.screenshot(
+        path=f"{path}-tools.png", animations="disabled", full_page=True
+    )
+    await slot.click()
+    await expect(
+        dialog.get_by_role(
+            "img", name="T4 assembly schematic: ER32 collet chuck, Carbide drill"
+        )
+    ).to_be_visible()
+    assert await dialog.evaluate("el => el.scrollWidth<=el.clientWidth")
+    assert await page.locator("ha-shop-panel").evaluate(
+        "el => el.scrollWidth<=el.clientWidth"
+    )
+    await page.screenshot(path=f"{path}-assembly.png", animations="disabled")
+    await dialog.get_by_role("button", name="Report broken").click()
+    await expect(dialog.get_by_label("Which piece?")).to_have_value("0")
+    await dialog.get_by_role("button", name="Mark broken").click()
+    await expect(dialog).to_be_hidden()
+    await expect(slot).not_to_contain_text("Carbide drill")
+    await expect(slot).to_contain_text("ER32 collet chuck")
+    await page.get_by_role("link", name="All machines").click()
+    await page.get_by_role("link", name="Lathe 02").click()
+    await expect(page.get_by_text("Machine offline.", exact=False)).to_be_visible()
+    await expect(page.locator("[data-slot]")).to_have_count(0)
+    await page.get_by_role("link", name="Inventory", exact=True).click()
+    await expect(page.get_by_role("link", name="Carbide drill")).to_contain_text(
+        "3 available"
+    )
+    await expect(page.get_by_role("link", name="Carbide drill")).to_contain_text(
+        "1 broken"
+    )

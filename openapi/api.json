@@ -456,6 +456,32 @@
         ],
         "type": "object"
       },
+      "Feed": {
+        "enum": [
+          "not_connected",
+          "current",
+          "unavailable"
+        ],
+        "type": "string"
+      },
+      "Fleet": {
+        "properties": {
+          "machines": {
+            "items": {
+              "$ref": "#/components/schemas/Machine"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Feed"
+          }
+        },
+        "required": [
+          "machines",
+          "status"
+        ],
+        "type": "object"
+      },
       "Geometry": {
         "additionalProperties": false,
         "description": "Physical dimensions are always millimeters. Missing is never interpreted as zero.",
@@ -533,7 +559,7 @@
           },
           "mounts": {
             "items": {
-              "$ref": "#/components/schemas/Mount"
+              "$ref": "#/components/schemas/Placement"
             },
             "type": "array"
           },
@@ -559,7 +585,6 @@
       },
       "Kind": {
         "enum": [
-          "machine",
           "drill",
           "spot_drill",
           "end_mill",
@@ -581,10 +606,115 @@
         ],
         "type": "string"
       },
+      "Machine": {
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "model": {
+            "nullable": true,
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "station_count": {
+            "format": "uint32",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "table_complete": {
+            "type": "boolean"
+          },
+          "table_kind": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/TableKind"
+              }
+            ],
+            "nullable": true
+          },
+          "tools": {
+            "description": "Null means no credible current table. An empty array means all unassigned.",
+            "items": {
+              "$ref": "#/components/schemas/Tool"
+            },
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "available",
+          "id",
+          "name",
+          "table_complete"
+        ],
+        "type": "object"
+      },
+      "MachineTools": {
+        "properties": {
+          "machine": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Machine"
+              }
+            ],
+            "description": "Missing when Haas no longer lists a machine that still has pairings.",
+            "nullable": true
+          },
+          "needs_review": {
+            "description": "A number disappeared from a complete table or its reported type changed.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "paired": {
+            "items": {
+              "$ref": "#/components/schemas/Item"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/Feed"
+          }
+        },
+        "required": [
+          "needs_review",
+          "paired",
+          "status"
+        ],
+        "type": "object"
+      },
       "Mount": {
         "additionalProperties": false,
         "properties": {
           "machine_id": {
+            "type": "string"
+          },
+          "slot": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "machine_id",
+          "slot"
+        ],
+        "type": "object"
+      },
+      "Placement": {
+        "properties": {
+          "machine_id": {
+            "type": "string"
+          },
+          "paired_type": {
+            "description": "Reported at pairing time. Never accepted in an install request.",
+            "nullable": true,
             "type": "string"
           },
           "slot": {
@@ -905,6 +1035,43 @@
         "required": [
           "access",
           "version"
+        ],
+        "type": "object"
+      },
+      "TableKind": {
+        "enum": [
+          "mill",
+          "lathe",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "Tool": {
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "pocket": {
+            "format": "int32",
+            "nullable": true,
+            "type": "integer"
+          },
+          "slot": {
+            "description": "Stable within a machine even when a tool moves to or from the spindle.",
+            "type": "string"
+          },
+          "tool_id": {
+            "type": "string"
+          },
+          "tool_type": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "active",
+          "slot",
+          "tool_id"
         ],
         "type": "object"
       }
@@ -1311,7 +1478,7 @@
             "bearer": []
           }
         ],
-        "summary": "Create a bin, serialized asset or machine. Requires Idempotency-Key.",
+        "summary": "Create a bin or serialized asset. Requires Idempotency-Key.",
         "tags": [
           "inventory"
         ]
@@ -1598,29 +1765,15 @@
         ]
       }
     },
-    "/v1/machines/{id}/tools": {
+    "/v1/machines": {
       "get": {
-        "operationId": "tools",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "id",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          }
-        ],
+        "operationId": "machines",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/Item"
-                  },
-                  "title": "Array_of_Item",
-                  "type": "array"
+                  "$ref": "#/components/schemas/Fleet"
                 }
               }
             },
@@ -1654,7 +1807,65 @@
             "bearer": []
           }
         ],
-        "summary": "List manually confirmed tool placements. This never queries a controller.",
+        "summary": "Read the Haas Stats machine directory and current tool tables.",
+        "tags": [
+          "inventory"
+        ]
+      }
+    },
+    "/v1/machines/{id}/tools": {
+      "get": {
+        "operationId": "tools",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineTools"
+                }
+              }
+            },
+            "description": "successful operation",
+            "headers": {
+              "cache-control": {
+                "required": true,
+                "schema": {
+                  "type": "string"
+                },
+                "style": "simple"
+              },
+              "etag": {
+                "schema": {
+                  "nullable": true,
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Inspect reported tools, confirmed inventory and conflicting observations.",
         "tags": [
           "inventory"
         ]

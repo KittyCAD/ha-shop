@@ -305,3 +305,90 @@ def test_invalid_summary_cannot_be_interpreted_as_zero(invalid: object) -> None:
     data["available"] = invalid
     with pytest.raises(ShopError):
         Summary.parse(data)
+
+
+async def test_read_only_haas_feed_and_broken_slot(
+    hass: HomeAssistant,
+    entry: ShopEntry,
+    hass_client: ClientSessionGenerator,
+    local_auth: AuthProvider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from homeassistant.config_entries import ConfigEntryState
+
+    machine = SimpleNamespace(
+        id="mill",
+        name="Sample mill",
+        model="VMC",
+        available=True,
+        serial_number="do-not-relay",
+        events=["do-not-relay"],
+        tools={
+            "table_kind": "mill",
+            "station_count": 20,
+            "raw_slot_count": 1,
+            "unassigned_tool_count": 0,
+            "tools": [
+                {
+                    "tool_id": "04",
+                    "pocket": 0,
+                    "state": "active",
+                    "tool_type": "drill",
+                    "details": ["do-not-relay"],
+                }
+            ],
+        },
+    )
+    runtime = SimpleNamespace(
+        last_update_success=True, data=SimpleNamespace(machines={"mill": machine})
+    )
+    source = SimpleNamespace(state=ConfigEntryState.LOADED, runtime_data=runtime)
+    original = hass.config_entries.async_entries
+
+    def entries(domain: str | None = None, **kwargs: object) -> list[object]:
+        if domain == "haas_stats":
+            return [source]
+        return list(original(domain))
+
+    monkeypatch.setattr(hass.config_entries, "async_entries", entries)
+    await entry.runtime_data.async_refresh()
+    user, token = await identity(hass, GROUP_ID_USER)
+    client = await hass_client(token)
+    fleet = await (await client.get(f"{PREFIX}/machines")).json()
+    assert fleet["machines"][0]["tools"][0]["slot"] == "T4"
+    assert "do-not-relay" not in json.dumps(fleet)
+    assert (await client.post(f"{PREFIX}/machines", json={})).status == 405
+    assert (await client.post(f"{PREFIX}/internal/haas", json={})).status == 404
+    assert (
+        await client.post(
+            f"{PREFIX}/inventory", json=DRILL, headers={"Idempotency-Key": "create-bit"}
+        )
+    ).status == 200
+    position = {"machine_id": "mill", "slot": "T4"}
+    assert (
+        await client.post(
+            f"{PREFIX}/inventory/bit/events",
+            json={"change": {"action": "install", "mount": position}},
+            headers={"Idempotency-Key": "install", "If-Match": '"1"'},
+        )
+    ).status == 200
+    tools = await (await client.get(f"{PREFIX}/machines/mill/tools")).json()
+    assert tools["paired"][0]["id"] == "bit"
+    await hass.async_block_till_done()
+    runtime.last_update_success = False
+    await entry.runtime_data.async_refresh()
+    fleet = await (await client.get(f"{PREFIX}/machines")).json()
+    assert fleet["status"] == "unavailable" and fleet["machines"][0]["tools"] is None
+    await hass.services.async_call(
+        DOMAIN,
+        "report_broken",
+        {"item_id": "bit", **position},
+        blocking=True,
+        context=Context(user_id=user.id),
+    )
+    bit = await (await client.get(f"{PREFIX}/inventory/bit")).json()
+    assert (
+        bit["mounts"] == [] and bit["stock"]["broken"] == bit["stock"]["available"] == 1
+    )

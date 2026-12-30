@@ -18,7 +18,7 @@ Home Assistant panel / action -> HA companion         read-only consumers
 - **Item** is a bin or a serialized unit. Counts track available, broken and
   pending pieces separately. A mount identifies the exact machine and position.
   A cutter, its holder and a fixture are distinct roles. No duplicate occupier
-  of the same role is allowed. Machines and serialized units cannot be counted
+  of the same role is allowed. Serialized units cannot be counted
   more than once in a record. Retiring hides a record, never erases history.
 - **Event** is an append-only post-change snapshot with a global sequence, time,
   actor and optional note. Undo is another event and checks for slot conflicts.
@@ -33,6 +33,27 @@ availability. The event, current view, import keys and replay response commit
 together. A retry uses the same actor and key. A different request under the
 same key yields 409. Keep one writer replica and use a consistent SQLite backup
 or stop it before copying the volume. Protect the database, WAL and backups.
+
+## One machine registry
+
+Haas Stats owns enrollment, names, availability and observations. Shop serves a
+read-only, in-memory projection at `GET /v1/machines`. It filters out addresses,
+serials, details, offsets, alarms and events. A direct collector is polled every
+10 seconds. Otherwise the HA companion relays only the needed fields from the
+single loaded Haas Stats integration to a private bridge-only route. This path
+is not in the HA proxy or the public schema and is disabled with a direct source.
+Failed or expired observations never supply live slots. No controller credentials
+are needed in Shop for the native HA route.
+
+`GET /v1/machines/{id}/tools` returns reported slots, paired stock and
+`needs_review`. Tool numbers are canonical (`04`, `t04` and `T4` are `T4`).
+A pocket move, including into the spindle, is not a tool change. A disappeared
+number in a complete table, or a changed known type, prompts review. A null
+table indicates no reliable information, not an empty magazine. If the table
+is unavailable, a person can confirm a placement on an enrolled machine.
+Removing or reporting a broken piece works even after unenrollment. Reinstating
+it requires a current enrollment. Observations never move stock. The inventory
+cursor does not advance when a controller changes state.
 
 ## Consumers
 

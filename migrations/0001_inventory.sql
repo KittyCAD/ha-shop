@@ -17,14 +17,14 @@ CREATE INDEX product_stock ON inventory(product_id, id);
 -- A broken cutter leaves its holder in the spindle. A tool number alone is
 -- neither a product identifier nor a guarantee of a particular physical tool.
 CREATE TABLE mounts (
-    machine_id TEXT NOT NULL REFERENCES inventory(id),
+    machine_id TEXT NOT NULL, -- external Haas Stats enrollment, never a local item
     slot TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('holder', 'cutter', 'fixture')),
     item_id TEXT NOT NULL REFERENCES inventory(id),
-    PRIMARY KEY (machine_id, slot, role),
-    CHECK (machine_id <> item_id)
+    paired_type TEXT,
+    PRIMARY KEY (machine_id, slot, role)
 ) WITHOUT ROWID, STRICT;
-CREATE INDEX mounted_items ON mounts(item_id, machine_id, slot);
+CREATE INDEX mounted_items ON mounts(item_id, machine_id, slot, paired_type);
 
 CREATE TABLE events (
     sequence INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,7 +54,7 @@ CREATE TABLE operations (
 
 CREATE VIEW stock_view AS
 SELECT i.id, i.revision, p.spec, i.state,
-       (SELECT json_group_array(json_object('machine_id', m.machine_id, 'slot', m.slot))
-          FROM (SELECT machine_id, slot FROM mounts
+       (SELECT json_group_array(json_object('machine_id', m.machine_id, 'slot', m.slot, 'paired_type', m.paired_type))
+          FROM (SELECT machine_id, slot, paired_type FROM mounts
                 WHERE item_id=i.id ORDER BY machine_id, slot) AS m) AS positions
 FROM inventory i JOIN products p ON p.id=i.product_id;

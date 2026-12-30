@@ -9,12 +9,14 @@ credentials in Home Assistant.
 
 ## Using it
 
-- **Shop** in the HA sidebar lists cutters, holders, workholding, fixtures, machines
-  and supplies. Search by name, part, location, serial, machine or slot. Use
-  **Needs count**, **Broken** and **Low stock** to see what needs attention.
-- Add a bin of interchangeable pieces, or a single serialized asset. Use a matching
-  machine ID from your existing machine registry. A machine is a placement target,
-  not a source of inventory.
+- In **Inventory**, search by name, part, location, serial, machine ID or slot.
+  Filter by manufacturer, location, category and status. Add a bin of interchangeable
+  pieces or an individual serialized asset.
+- **Machines** comes from [Haas Stats](https://github.com/KittyCAD/haas-stats).
+  Select a machine, then a reported tool number and **Pair inventory**. The
+  assembly drawing shows the holder and cutter together; dashed parts are
+  unpaired. It’s a schematic, not a fit check. Machines cannot be created or
+  edited here, including through the API or Ramp.
 - Open an item and select **Report broken**. Choose a spare or the exact machine
   and slot. Only that piece moves to broken stock. Repair, discard, request a
   reorder or undo the latest operator change. The history remains intact.
@@ -33,7 +35,8 @@ export SHOP_TRANSPORT=home-assistant
 ha-shop list
 ha-shop list --kind drill --available
 ha-shop list --manufacturer 'LANG Technik'
-ha-shop add --id mill-1 --name 'Mill 01' --kind machine
+ha-shop machines
+# Example: Haas Stats reports tool 4 on mill-1.
 ha-shop add --id bit-6 --name '6 mm stub drill' --kind drill --quantity 4 --location 'A2'
 ha-shop install bit-6 --machine mill-1 --slot T04
 ha-shop tools mill-1

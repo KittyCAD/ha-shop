@@ -1,6 +1,7 @@
 //! Local shop inventory. The server owns stock; clients submit explicit changes.
 pub mod api;
 pub mod error;
+pub mod haas;
 pub mod model;
 pub mod ramp;
 pub mod store;

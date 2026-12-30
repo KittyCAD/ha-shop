@@ -66,6 +66,8 @@ def main() -> None:
         with ZipFile(archive, "a") as bundle:
             for name, asset in {
                 "kit.css": ui_dir / "style.css",
+                "assembly.js": root / "web/assembly.js",
+                "machines.js": root / "web/machines.js",
                 "shop.js": root / "web/shop.js",
                 "shop.css": root / "web/shop.css",
             }.items():
