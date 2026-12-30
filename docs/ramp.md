@@ -58,7 +58,14 @@ transaction or reimbursement as hashes, not provider IDs. The same line is
 recognized after a reviewer renames it or counts the bin. Two identical lines
 on one receipt are two purchases. A second upload on that payment with the
 same lines, even in another order, is a duplicate. A repeat order on another
-payment is **not** a duplicate just because the SKU matches.
+payment is **not** a duplicate just because the SKU matches. Overlapping
+attachments with different sets of lines or quantities stay in review.
+
+If a later scan supplies a payment link for a previously saved receipt,
+`--new-only` keeps that row for review. Applying the unchanged row attaches
+the link without incrementing inventory or adding a purchase event. Checks
+keep all receipts for a payment together. A payment with more than 500 lines
+bypasses automatic filtering: review it as a whole before splitting a batch.
 
 Keep `source_key` and `source` intact. To resolve another attachment after
 checking it against the original in Ramp, set `resolution` on the affected line:

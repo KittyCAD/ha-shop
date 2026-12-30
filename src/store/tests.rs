@@ -446,6 +446,16 @@ async fn query_plans_on_representative_inventory() {
         ("undo", LAST_TWO, "item_events"),
         ("receipt", FIND_LINE, "sqlite_autoindex_ramp_lines"),
         (
+            "late charge",
+            provenance::ATTACH_PURCHASE,
+            "sqlite_autoindex_ramp_sources",
+        ),
+        (
+            "attachment",
+            provenance::RECEIPT_ROWS,
+            "ramp_receipt_identity",
+        ),
+        (
             "reordered",
             provenance::SAME_RECEIPT,
             "ramp_receipt_identity",

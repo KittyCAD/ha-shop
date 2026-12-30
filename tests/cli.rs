@@ -649,3 +649,196 @@ fn inventory_names_do_not_get_lost_as_fees_or_misread_as_cutters() {
     }
     assert_eq!(lines[1]["name"], "Clamping™ jaw pair");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_charge_link_is_reviewable_and_links_copies_in_either_order() {
+    for reverse in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, url) = operator(&dir).await;
+        let lines = json!([{"item_name":"Stub drill","quantity":3,"part_number":"EX-3","manufacturer":"Fixture"}]);
+        let live = receipt("original", "one", lines.clone());
+        let copy = receipt("copy", "one", lines.clone());
+        let mut saved = scanned(&live);
+        saved["lines"][0]["source"]["purchase_key"] = Value::Null;
+        let first = apply_batch(&url, "saved", &saved);
+        let id = first["lines"][0]["item_id"].as_str().unwrap();
+        let mut together = scanned(&copy);
+        together["lines"]
+            .as_array_mut()
+            .unwrap()
+            .push(scanned(&live)["lines"][0].clone());
+        if reverse {
+            together["lines"].as_array_mut().unwrap().reverse();
+        }
+        let preview = invoke(
+            &url,
+            &["ramp", "preview"],
+            &serde_json::to_vec(&together).unwrap(),
+        );
+        assert!(
+            preview["lines"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|l| l["decision"] == "duplicate")
+        );
+        let scan =
+            |input: &[u8]| invoke(&url, &["ramp", "scan", "--new-only", "--input", "-"], input);
+        // Preview rolled back, so the original still needs its metadata attached.
+        assert_eq!(scan(&live)["lines"].as_array().unwrap().len(), 1);
+        let bound = apply_batch(&url, "bind", &together);
+        assert_eq!(bound, preview);
+        assert_eq!(scan(&live)["lines"], json!([]));
+        assert_eq!(scan(&copy)["lines"], json!([]));
+        assert_eq!(invoke(&url, &["get", id], b"")["stock"]["pending"], 3);
+        assert_eq!(invoke(&url, &["list"], b"")["cursor"], 1);
+        let wrong = scan(&receipt("original", "changed-payment", lines));
+        let check = invoke(
+            &url,
+            &["ramp", "preview"],
+            &serde_json::to_vec(&wrong).unwrap(),
+        );
+        assert_eq!(check["lines"][0]["decision"], "conflict");
+        server.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_attachment_overlap_never_hides_a_repeat_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, url) = operator(&dir).await;
+    let items = |second: &str| json!([{"item_name":"Stub drill","quantity":3},{"item_name":second,"quantity":1}]);
+    let first = scanned(&receipt("original", "one", items("Vise")));
+    apply_batch(&url, "one", &first);
+    for products in [
+        json!([{"item_name":"Stub drill","quantity":3}]),
+        items("Collet"),
+    ] {
+        let raw = receipt("second", "one", products.clone());
+        let mut kept = invoke(&url, &["ramp", "scan", "--new-only", "--input", "-"], &raw);
+        assert_eq!(
+            kept["lines"].as_array().unwrap().len(),
+            products.as_array().unwrap().len()
+        );
+        let batch = serde_json::to_vec(&kept).unwrap();
+        let preview = invoke(&url, &["ramp", "preview"], &batch);
+        assert_eq!(preview["lines"][0]["decision"], "conflict");
+        if products.as_array().unwrap().len() == 2 {
+            for line in kept["lines"].as_array_mut().unwrap() {
+                line["resolution"] = json!({"action":"distinct"});
+            }
+            assert_eq!(
+                apply_batch(&url, "second", &kept)["lines"][0]["decision"],
+                "new"
+            );
+        }
+    }
+    server.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interleaved_uploads_match_whole_receipts_in_input_order() {
+    let a = json!({"item_name":"Stub drill","quantity":3});
+    let b = json!({"item_name":"Vise","quantity":1});
+    let original = scanned(&receipt("original", "one", json!([a, b])));
+    let copy = scanned(&receipt("copy", "one", json!([b, a])));
+    let lines = [
+        &original["lines"][0],
+        &original["lines"][1],
+        &copy["lines"][0],
+        &copy["lines"][1],
+    ];
+    for order in [[0, 2, 1, 3], [2, 1, 3, 0], [0, 3, 2, 1], [3, 0, 1, 2]] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, url) = operator(&dir).await;
+        let batch = json!({"lines":order.map(|i|lines[i])});
+        let preview = invoke(
+            &url,
+            &["ramp", "preview"],
+            &serde_json::to_vec(&batch).unwrap(),
+        );
+        for (i, row) in order.iter().enumerate() {
+            let proposal = &preview["lines"][i];
+            assert_eq!(proposal["index"], i);
+            let expected = if *row / 2 == order[0] / 2 {
+                "new"
+            } else {
+                "duplicate"
+            };
+            assert_eq!(proposal["decision"], expected, "{order:?} at {i}");
+        }
+        assert_eq!(apply_batch(&url, "both", &batch), preview);
+        assert_eq!(invoke(&url, &["list"], b"")["cursor"], 2);
+        server.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expanded_original_does_not_hide_a_shorter_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, url) = operator(&dir).await;
+    let a = json!({"item_name":"Stub drill","quantity":3});
+    let b = json!({"item_name":"Vise","quantity":1});
+    apply_batch(
+        &url,
+        "first",
+        &scanned(&receipt("original", "one", json!([a]))),
+    );
+    let both = serde_json::to_vec(&json!({"data":[{"receipts":[
+        {"receipt_uuid":"original","transaction_uuid":"one","structured_data":{"line_items":[a,b]}},
+        {"receipt_uuid":"copy","transaction_uuid":"one","structured_data":{"line_items":[a]}}
+    ]}]}))
+    .unwrap();
+    let kept = invoke(&url, &["ramp", "scan", "--new-only", "--input", "-"], &both);
+    assert_eq!(kept["lines"].as_array().unwrap().len(), 2);
+    let key = &scanned(&receipt("copy", "one", json!([a])))["lines"][0]["source_key"];
+    for mut batch in [kept, scanned(&both)] {
+        for _ in 0..2 {
+            let lines = batch["lines"].as_array().unwrap();
+            let index = lines.iter().position(|l| &l["source_key"] == key).unwrap();
+            let preview = invoke(
+                &url,
+                &["ramp", "preview"],
+                &serde_json::to_vec(&batch).unwrap(),
+            );
+            assert_eq!(preview["lines"][index]["decision"], "conflict");
+            batch["lines"].as_array_mut().unwrap().reverse();
+        }
+    }
+    server.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn payment_spanning_check_limit_is_kept_for_review_as_a_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, url) = operator(&dir).await;
+    let line = json!({"item_name":"Stub drill","quantity":3});
+    apply_batch(
+        &url,
+        "first",
+        &scanned(&receipt("original", "large", json!([line]))),
+    );
+    let batch = serde_json::to_vec(&json!({"data":[{"receipts":[
+        {"receipt_uuid":"original","transaction_uuid":"large","structured_data":{"line_items":vec![line.clone();500]}},
+        {"receipt_uuid":"copy","transaction_uuid":"large","structured_data":{"line_items":[line]}},
+        {"receipt_uuid":"other","transaction_uuid":"small","structured_data":{"line_items":[line]}}
+    ]}]})).unwrap();
+    apply_batch(
+        &url,
+        "other",
+        &scanned(&receipt("other", "small", json!([line]))),
+    );
+    let pending = invoke(
+        &url,
+        &["ramp", "scan", "--new-only", "--input", "-"],
+        &batch,
+    );
+    let lines = pending["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 501);
+    assert!(
+        lines
+            .iter()
+            .all(|l| l["source"]["purchase_key"] == ha_shop::digest("large"))
+    );
+    server.close().await.unwrap();
+}

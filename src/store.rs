@@ -79,7 +79,7 @@ const HISTORY: &str = "SELECT sequence, occurred_at, actor, action, note, snapsh
 const FEED: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE sequence>? ORDER BY sequence LIMIT ?";
 const LAST_TWO: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE item_id=? ORDER BY sequence DESC LIMIT 2";
 const FIND_LINE: &str = "SELECT l.source_key,l.fingerprint,l.item_id,s.original_key,
-    s.receipt_key,s.line_index,s.line_key,s.scan_key
+    s.receipt_key,s.line_index,s.line_key,s.scan_key,s.purchase_key
     FROM ramp_lines l LEFT JOIN ramp_sources s ON s.source_key=l.source_key
     WHERE l.source_key=?";
 const REPLAY: &str = "SELECT fingerprint,response FROM operations WHERE actor=? AND key=?";
@@ -609,9 +609,16 @@ async fn intake(
     }
     let mut lines = Vec::new();
     let mut versions = Vec::new();
-    for (index, line) in batch.lines.iter().enumerate() {
+    let attachments =
+        provenance::Attachments::new(batch.lines.iter().filter_map(|l| l.source.as_ref()));
+    // Resolve existing rows before considering new uploads. The order in
+    // which Ramp returns an original and a copy must not decide inventory.
+    for line in &batch.lines {
         line.validate()?;
-        if let Some(prior) = provenance::seen(db, index, line).await? {
+        provenance::attach_purchase(db, line).await?;
+    }
+    for (index, line) in provenance::receipt_order(&batch.lines) {
+        if let Some(prior) = provenance::seen(db, index, line, &attachments).await? {
             lines.push(prior);
             continue;
         }
@@ -690,6 +697,7 @@ async fn intake(
             prior_source_key: None,
         });
     }
+    lines.sort_unstable_by_key(|proposal| proposal.index);
     let review = crate::digest(serde_json::to_vec(&(batch, &lines, versions))?);
     Ok(Preview { lines, review })
 }

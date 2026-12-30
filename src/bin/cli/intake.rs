@@ -837,12 +837,9 @@ pub(crate) async fn scan(scan: &Scan, api: Option<&super::Api>) -> Result<()> {
         review.skipped,
         review.lines.len()
     );
-    review.lines.sort_by(|a, b| {
-        a.source
-            .as_ref()
-            .map(|s| (&s.receipt_key, s.line_index))
-            .cmp(&b.source.as_ref().map(|s| (&s.receipt_key, s.line_index)))
-    });
+    review
+        .lines
+        .sort_by(|a, b| scan_order(a).cmp(&scan_order(b)));
     if let Some(api) = api {
         review.lines = pending(api, review.lines).await?;
     }
@@ -854,11 +851,50 @@ pub(crate) async fn scan(scan: &Scan, api: Option<&super::Api>) -> Result<()> {
     })
 }
 
+fn payment(source: &Source) -> &str {
+    source
+        .purchase_key
+        .as_deref()
+        .unwrap_or(&source.receipt_key)
+}
+
+fn scan_order(line: &RampLine) -> Option<(&str, &str, u32)> {
+    line.source
+        .as_ref()
+        .map(|s| (payment(s), s.receipt_key.as_str(), s.line_index))
+}
+
 async fn pending(api: &super::Api, lines: Vec<RampLine>) -> Result<Vec<RampLine>> {
     let mut already_seen = 0;
     let mut uncertain = 0;
     let mut keep = Vec::new();
-    for chunk in lines.chunks(500) {
+    // Keep all attachments for one payment in the same source check. A
+    // prefix at a request boundary cannot prove an entire order is identical.
+    let mut remaining = lines.as_slice();
+    while !remaining.is_empty() {
+        let mut end = remaining.len().min(500);
+        if let Some(next) = remaining.get(end).and_then(|line| line.source.as_ref()) {
+            let same_payment = |line: &RampLine| {
+                line.source
+                    .as_ref()
+                    .is_some_and(|source| payment(source) == payment(next))
+            };
+            while end > 0 && same_payment(&remaining[end - 1]) {
+                end -= 1;
+            }
+            if end == 0 {
+                let count = remaining
+                    .iter()
+                    .take_while(|line| same_payment(line))
+                    .count();
+                uncertain += count;
+                keep.extend_from_slice(&remaining[..count]);
+                remaining = &remaining[count..];
+                continue;
+            }
+        }
+        let (chunk, rest) = remaining.split_at(end);
+        remaining = rest;
         let queries = chunk
             .iter()
             .map(|line| {

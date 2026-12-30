@@ -1,5 +1,7 @@
 //! Receipt identity is independent of the catalog. Two orders for the same
 //! part are purchases; two uploads of one order are observations of one purchase.
+use std::collections::BTreeMap;
+
 use sqlx::{FromRow, SqliteConnection};
 
 use crate::{
@@ -8,6 +10,10 @@ use crate::{
     store::{FIND_LINE, REMEMBER_LINE, Store, conflict},
 };
 
+pub(super) const ATTACH_PURCHASE: &str =
+    "UPDATE ramp_sources SET purchase_key=? WHERE source_key=? AND purchase_key IS NULL";
+pub(super) const RECEIPT_ROWS: &str =
+    "SELECT line_key,scan_key FROM ramp_sources WHERE receipt_key=?";
 pub(super) const SAME_RECEIPT: &str =
     "SELECT source_key FROM ramp_sources WHERE receipt_key=? AND line_key=? LIMIT 1";
 pub(super) const SAME_PURCHASE: &str =
@@ -29,6 +35,7 @@ struct Entry {
     line_index: Option<u32>,
     line_key: Option<String>,
     scan_key: Option<String>,
+    purchase_key: Option<String>,
 }
 impl Entry {
     fn original(&self) -> &str {
@@ -39,6 +46,10 @@ impl Entry {
             && self.line_index == Some(source.line_index)
             && self.line_key.as_ref() == Some(&source.line_key)
             && self.scan_key.as_ref() == Some(&source.scan_key)
+            && source
+                .purchase_key
+                .as_ref()
+                .is_none_or(|key| self.purchase_key.as_ref().is_none_or(|saved| saved == key))
     }
 }
 
@@ -71,6 +82,105 @@ impl Prior {
     }
 }
 
+/// Finish the first attachment before comparing another, even if a client
+/// interleaves their rows. Never pull an explicit alias ahead of its target.
+pub(super) fn receipt_order(lines: &[RampLine]) -> Vec<(usize, &RampLine)> {
+    let mut first = BTreeMap::new();
+    let mut ordered = lines.iter().enumerate().collect::<Vec<_>>();
+    for (index, line) in &ordered {
+        if let Some(source) = &line.source {
+            first.entry(&source.receipt_key).or_insert(*index);
+        }
+    }
+    ordered.sort_by_key(|(index, line)| {
+        if matches!(line.resolution, Some(Resolution::DuplicateOf { .. })) {
+            return *index;
+        }
+        line.source
+            .as_ref()
+            .and_then(|s| first.get(&s.receipt_key))
+            .copied()
+            .unwrap_or(*index)
+    });
+    ordered
+}
+
+/// A shared line is not proof of a second scan. Compare all supplied tool
+/// observations on an attachment, preserving multiplicity but not OCR order.
+pub(super) struct Attachments<'a>(BTreeMap<&'a str, Vec<(&'a str, &'a str)>>);
+
+impl<'a> Attachments<'a> {
+    pub(super) fn new(sources: impl Iterator<Item = &'a Source>) -> Self {
+        let mut batch = Self(BTreeMap::new());
+        for source in sources {
+            batch
+                .0
+                .entry(&source.receipt_key)
+                .or_default()
+                .push((&source.line_key, &source.scan_key));
+        }
+        for rows in batch.0.values_mut() {
+            rows.sort_unstable();
+        }
+        batch
+    }
+
+    async fn matches(
+        &self,
+        db: &mut SqliteConnection,
+        source: &Source,
+        prior: &Entry,
+    ) -> Result<bool, Error> {
+        let Some(rows) = self.0.get(source.receipt_key.as_str()) else {
+            return Ok(false);
+        };
+        let Some(original) = prior.receipt_key.as_deref() else {
+            return Ok(false);
+        };
+        // A rescanned original may have gained lines not in the ledger yet.
+        // An old subset cannot prove this is a copy of today's whole order.
+        if self.0.get(original).is_some_and(|now| now != rows) {
+            return Ok(false);
+        }
+        let mut stored = sqlx::query_as::<_, (String, String)>(RECEIPT_ROWS)
+            .bind(original)
+            .fetch_all(db)
+            .await?;
+        stored.sort_unstable();
+        Ok(stored
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .eq(rows.iter().copied()))
+    }
+}
+
+// A saved receipt may only acquire a parent on a later live scan. Enrich a
+// stable source within the preview/apply transaction, never in a read-only check.
+pub(super) async fn attach_purchase(
+    db: &mut SqliteConnection,
+    line: &RampLine,
+) -> Result<(), Error> {
+    let Some(source) = &line.source else {
+        return Ok(());
+    };
+    let Some(purchase) = &source.purchase_key else {
+        return Ok(());
+    };
+    let Some(entry) = lookup(db, &line.source_key).await? else {
+        return Ok(());
+    };
+    if entry.scan_key.is_none() && entry.fingerprint == line.fingerprint()? {
+        save_source(db, line, entry.original()).await?;
+    } else if entry.purchase_key.is_none() && entry.unchanged(source) {
+        sqlx::query(ATTACH_PURCHASE)
+            .bind(purchase)
+            .bind(&line.source_key)
+            .execute(db)
+            .await?;
+    }
+    Ok(())
+}
+
 // Never infer identity from a SKU alone. The occurrence number in line_key
 // keeps identical rows on a single invoice separate even when OCR reorders it.
 async fn prior(
@@ -78,12 +188,15 @@ async fn prior(
     key: &str,
     source: Option<&Source>,
     reviewed: Option<&RampLine>,
+    attachments: &Attachments<'_>,
 ) -> Result<Option<Prior>, Error> {
     let resolution = reviewed.and_then(|line| line.resolution.as_ref());
     if let Some(entry) = lookup(db, key).await? {
         // A changed row at a known receipt position is never a new purchase.
         let same = match reviewed {
-            None => source.is_some_and(|s| entry.unchanged(s)),
+            None => source.is_some_and(|s| {
+                entry.unchanged(s) && (s.purchase_key.is_none() || entry.purchase_key.is_some())
+            }),
             Some(line) => {
                 let reviewed_again = line.fingerprint()? == entry.fingerprint;
                 match source {
@@ -136,7 +249,8 @@ async fn prior(
         let entry = existing(db, id).await?;
         let exact = ids.len() == 1
             && entry.scan_key.as_ref() == Some(&source.scan_key)
-            && reviewed.is_none_or(|l| l.item_id.is_none() && l.scan_key() == source.scan_key);
+            && reviewed.is_none_or(|l| l.item_id.is_none() && l.scan_key() == source.scan_key)
+            && attachments.matches(db, source, &entry).await?;
         return Ok(Some(Prior::new(entry, exact)));
     }
     // A new attachment on a known payment could be a different delivery, or
@@ -158,11 +272,19 @@ impl Store {
             return Err(Invalid("submit 1 to 500 Ramp sources"));
         }
         let mut tx = self.0.begin().await?;
+        let attachments = Attachments::new(checks.lines.iter().map(|l| &l.source));
         let mut decisions = Vec::with_capacity(checks.lines.len());
         for check in &checks.lines {
             validate_key(&check.source_key)?;
             check.source.validate()?;
-            let found = prior(&mut tx, &check.source_key, Some(&check.source), None).await?;
+            let found = prior(
+                &mut tx,
+                &check.source_key,
+                Some(&check.source),
+                None,
+                &attachments,
+            )
+            .await?;
             decisions.push(found.map_or(Decision::New, |p| p.decision));
         }
         tx.rollback().await?;
@@ -174,8 +296,17 @@ pub(super) async fn seen(
     db: &mut SqliteConnection,
     index: usize,
     line: &RampLine,
+    attachments: &Attachments<'_>,
 ) -> Result<Option<Proposed>, Error> {
-    let Some(prior) = prior(db, &line.source_key, line.source.as_ref(), Some(line)).await? else {
+    let Some(prior) = prior(
+        db,
+        &line.source_key,
+        line.source.as_ref(),
+        Some(line),
+        attachments,
+    )
+    .await?
+    else {
         return Ok(None);
     };
     let entry = prior.entry;

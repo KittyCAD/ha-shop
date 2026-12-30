@@ -7,6 +7,8 @@
 - Keep uncounted bins separate from confirmed machine assemblies in Fusion.
 - Reject stale tool selections, ignore conflicting mill pockets and keep the
   holder reusable when the cutter type changes.
+- Link late Ramp payment references without recounting. Compare whole
+  attachments so a shared line never hides a different order.
 
 ## 0.2.0
 
