@@ -30,7 +30,7 @@ RUN apt-get update \
     && install -d -o shop -g shop /data
 
 COPY --from=build /src/target/release/shop-server /usr/local/bin/shop-server
-COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY ha-shop/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 ENV SHOP_BIND=0.0.0.0:8080 \
     SHOP_DATABASE=/data/shop.sqlite3

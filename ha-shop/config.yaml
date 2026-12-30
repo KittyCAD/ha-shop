@@ -6,7 +6,6 @@ url: https://github.com/KittyCAD/ha-shop
 arch:
   - amd64
   - aarch64
-image: ghcr.io/kittycad/ha-shop
 startup: application
 boot: auto
 backup: cold

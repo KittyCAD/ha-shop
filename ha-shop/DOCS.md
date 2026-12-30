@@ -7,10 +7,12 @@ The Ramp CLI runs separately on an operator's computer, never inside HA.
 ## Home Assistant with Supervisor
 
 1. Add `https://github.com/KittyCAD/ha-shop` to the app store, install **Shop**
-   and start it. Leave its network port unpublished.
-2. Install the matching Shop companion from Marketplace as a custom
-   integration, or extract the release's `ha_shop.zip` under
-   `config/custom_components/ha_shop/`. Restart Core.
+   and start it. Leave its network port unpublished. Supervisor assembles the
+   image from the matching public Linux archive and checks its SHA-256 file.
+   You don't need a registry credential or a Rust compiler.
+2. Extract the matching [release](https://github.com/KittyCAD/ha-shop/releases)'s
+   `ha_shop.zip` under `config/custom_components/ha_shop/`, or add this repository
+   as a custom integration in your community store. Restart Core.
 3. In **Settings → Devices & services**, confirm the discovered Shop service.
    If it has not appeared, choose **Add integration → Shop → Connect the Home
    Assistant app**. The app exchanges its pairing credential through Supervisor.

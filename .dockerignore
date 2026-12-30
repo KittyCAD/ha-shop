@@ -5,5 +5,5 @@
 !src/
 !web/
 !migrations/
-!docker-entrypoint.sh
+!ha-shop/docker-entrypoint.sh
 !LICENSE
