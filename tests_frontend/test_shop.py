@@ -1,6 +1,7 @@
 """Run the released UI on regular Google Chrome and a real, temporary service."""
 
 import asyncio
+import json
 import os
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
@@ -523,12 +524,18 @@ async def test_item_first_record_machine_then_resolve_position(
     await expect(dialog.get_by_text("Needs count · 5 purchased")).to_be_visible()
     await expect(dialog.get_by_text("0 available", exact=False)).to_have_count(0)
     await page.screenshot(path=f"{path}-a-item.png", animations="disabled")
-    await dialog.get_by_role("button", name="Pair to machine").click()
+    pair = dialog.get_by_role("button", name="Pair to machine")
+    await expect_touch_target(pair)
+    await pair.click()
     await page.screenshot(path=f"{path}-a-select.png", animations="disabled")
-    await dialog.get_by_role("combobox", name="Machine").select_option("lathe")
+    machine = dialog.get_by_role("combobox", name="Machine")
+    await expect_touch_target(machine)
+    await machine.select_option("lathe")
     await expect(dialog.get_by_label("Tool number")).to_be_empty()
     await page.screenshot(path=f"{path}-b-machine.png", animations="disabled")
-    await dialog.get_by_role("button", name="Already installed").click()
+    save = dialog.get_by_role("button", name="Already installed")
+    await expect_touch_target(save)
+    await save.click()
     await expect(dialog).to_be_hidden()
     await expect(row).to_contain_text("Lathe 02")
     await expect(row).to_contain_text("Position pending")
@@ -602,18 +609,99 @@ async def test_pair_counted_item_without_spending_or_moving_its_spares(
     await expect(row).to_contain_text("4 available")
 
 
-async def test_unfiltered_picker_can_reach_the_whole_catalog(
-    service: str, page: Page
-) -> None:
+async def expect_touch_target(control: Locator) -> None:
+    await expect(control).to_be_in_viewport(ratio=1)
+    box = await control.bounding_box()
+    assert box is not None and min(box["width"], box["height"]) >= 44
+
+
+async def test_direct_machine_link_does_not_draw_the_hidden_gallery(page: Page) -> None:
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    await page.reload()
+    await page.get_by_label("API credential").fill(TOKEN)
+    await page.get_by_role("button", name="Connect").click()
+    await expect(page.locator('[data-slot="T4"]')).to_be_visible()
+    await expect(page.locator("#rows [data-item]")).to_have_count(0)
+    await page.get_by_role("link", name="Inventory", exact=True).click()
+    await expect(page.locator('[data-item="bit"] .kit-preview svg')).to_be_visible()
+
+
+async def test_shop_floor_shorthand_in_both_searches(page: Page, service: str) -> None:
+    # The cutter's measurement is in the product definition, not its name.
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as session:
+        for key, name, kind, part, geometry in [
+            ("gauge", "Z gauge", "measuring_tool", "EX-12", {}),
+            ("stub", "Stub cutter", "end_mill", "EX-120", {"diameter_mm": 6.35}),
+        ]:
+            item = {
+                "id": key,
+                "product": {
+                    "id": key,
+                    "kind": kind,
+                    "name": name,
+                    "manufacturer": "Example",
+                    "part_number": part,
+                    "geometry": geometry,
+                },
+                "quantity": 1,
+            }
+            async with session.post(
+                "/v1/inventory", json=item, headers={"Idempotency-Key": key}
+            ) as response:
+                assert response.status == 200, await response.text()
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(page.get_by_role("link", name="Z gauge")).to_be_visible()
+    search = page.get_by_role("searchbox")
+    await search.fill("ex12")
+    await expect(page.locator("#rows [data-item]")).to_have_count(2)
+    await expect(page.locator("#rows [data-item]").first).to_contain_text("Z gauge")
+    for value, name in [
+        ("dr06", "Carbide drill"),
+        ("3mm", "Spot drill"),
+        ("3.0 mm", "Spot drill"),
+        ("6.35mm", "Stub cutter"),
+        ("mill 01 T04", "ER32 collet chuck"),
+    ]:
+        await search.fill(value)
+        await expect(page.locator("#rows [data-item]")).to_have_count(1)
+        await expect(page.locator("#rows")).to_contain_text(name)
+        await expect(search).to_be_focused()
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    await page.locator('[data-slot="T17"]').click()
+    dialog = page.get_by_role("dialog")
+    picker = dialog.get_by_role("combobox")
+    for value, name in [
+        ("3mm", "Spot drill"),
+        ("6.350 mm", "Stub cutter"),
+        ("DR06", "Carbide drill"),
+    ]:
+        await picker.fill(value)
+        await expect(dialog.get_by_role("option")).to_have_count(1)
+        await expect(dialog.get_by_role("option")).to_contain_text(name)
+    await picker.press("ArrowDown")
+    await picker.press("Enter")
+    await expect(dialog.get_by_text("Carbide drill, 6 mm", exact=True)).to_be_visible()
+    await expect(dialog.get_by_role("button", name="Already installed")).to_be_enabled()
+
+
+async def test_full_shop_on_a_phone(service: str, page: Page) -> None:
+    """Keep every part reachable, without drawing every illustration up front."""
+    await page.set_viewport_size({"width": 390, "height": 844})
     batch = {
         "lines": [
             {
-                "name": f"Stub drill {n:02d}",
+                "name": f"Stub drill {n:03d}, {'13' if n % 2 else '0.3'} mm",
+                "manufacturer": f"Maker {n % 28}",
+                "part_number": f"SD-{n:04d}",
                 "kind": "drill",
                 "quantity": 1,
                 "source_key": f"{n:064x}",
             }
-            for n in range(60)
+            for n in range(413)
         ]
     }
     async with aiohttp.ClientSession(
@@ -627,14 +715,56 @@ async def test_unfiltered_picker_can_reach_the_whole_catalog(
             headers={"Idempotency-Key": "catalog"},
         ) as response:
             assert response.status == 200
-    await page.get_by_role("button", name="Refresh inventory").click()
-    await expect(page.get_by_role("link", name="Stub drill 59")).to_be_visible()
+    # Report wall time rather than gate on shared CI runner speed. Force layout
+    # after each input so the timings include updating the actual gallery.
+    timing = await page.locator("#refresh").evaluate(
+        """async button => {
+          const root = button.getRootNode(), rows = root.querySelector("#rows");
+          const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+          const start = performance.now();
+          button.click();
+          while (button.disabled) await frame();
+          await frame();
+          await frame();
+          const ready = performance.now() - start;
+          const items = rows.children.length;
+          const previews = rows.querySelectorAll(".kit-preview svg").length;
+          const search = root.querySelector("#search");
+          const filters = [];
+          const keys = ["s", "sd", "sd-", "sd-0", "sd-04", "sd-041", "sd-0412", ""];
+          for (const value of keys) {
+            search.value = value;
+            const before = performance.now();
+            search.dispatchEvent(new Event("input", {bubbles: true}));
+            rows.getBoundingClientRect();
+            filters.push(performance.now() - before);
+            await frame();
+          }
+          return {items, previews, refresh_ms: ready, filter_ms: filters};
+        }"""
+    )
+    folder = Path("artifacts/ui")
+    await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
+    await asyncio.to_thread(
+        (folder / "catalog.json").write_text, json.dumps(timing, indent=2)
+    )
+    assert timing["items"] == 418
+    assert 0 < timing["previews"] < 40
+    last_card = page.get_by_role("link", name="Stub drill 412")
+    await last_card.scroll_into_view_if_needed()
+    await expect(last_card.locator(".kit-preview svg")).to_be_visible()
+    search = page.get_by_role("searchbox")
+    await search.fill("3mm")
+    await expect(page.locator("#rows [data-item]")).to_have_count(1)
+    await expect(page.locator("#rows")).to_contain_text("Spot drill")
+    await search.fill("sd0412")
+    await expect(last_card).to_be_visible()
     await page.get_by_role("link", name="Machines", exact=True).click()
     await page.get_by_role("link", name="Mill 01").click()
     await page.locator('[data-slot="T4"]').click()
     dialog = page.get_by_role("dialog")
     await dialog.get_by_role("button", name="Pair inventory").click()
-    last = dialog.get_by_role("option", name="Stub drill 59")
+    last = dialog.get_by_role("option", name="Stub drill 412")
     await expect(last).to_have_count(1)
     await last.click()
     await expect(dialog.get_by_role("button", name="Already installed")).to_be_enabled()

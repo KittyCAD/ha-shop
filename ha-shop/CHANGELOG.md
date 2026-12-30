@@ -2,6 +2,8 @@
 
 ## 0.3.1
 
+- Draw tool previews as you scroll. Search by part number with or without
+  dashes, by size like `3mm`, or by tool number like `T04`.
 - Clear inventory and pending edits when HA access changes. Keep a late
   response from closing the next edit or showing a removed holder.
 - Keep confirmed pairings visible on a failed refresh, without offering old

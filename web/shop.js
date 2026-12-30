@@ -24,6 +24,7 @@ import {
   equipmentCard,
   link,
   locationText,
+  previewFrame,
   renderMachines,
 } from "./machines.js";
 
@@ -145,7 +146,20 @@ function label(item) {
   const { product: p } = item;
   return join(kinds[p.kind], p.manufacturer, p.part_number);
 }
-function matches(item, search, machines) {
+const byName = new Intl.Collator(undefined, { numeric: true });
+const partKey = (value) => value.replace(/[-_‐‑]/g, "");
+const toolKey = (value) => value.replace(/^t0+(?=\d)/, "t");
+function sizeKey(value) {
+  const mm = Number(value.slice(0, -2));
+  return Number.isFinite(mm) ? mm + "mm" : value;
+}
+const searchText = (value) =>
+  value
+    .trim()
+    .toLocaleLowerCase()
+    .replace(/(\d)\s+mm\b/g, "$1mm");
+
+function searchEntry(item, machines) {
   const p = item.product;
   const values = [
     item.id,
@@ -157,8 +171,45 @@ function matches(item, search, machines) {
     item.stock.details.serial,
     ...positions(item).flatMap((m) => [m.machine_id, place(m, machines)]),
   ];
-  const haystack = values.join(" ").toLocaleLowerCase();
-  return search.split(/\s+/).every((word) => haystack.includes(word));
+  const text = searchText(values.join(" "));
+  // Match the actual diameter too. 3 mm is not 13 mm, 0.3 mm or 1/3 mm.
+  const sizes = (text.match(/[\d./]+mm\b/g) ?? []).map(sizeKey);
+  if (p.geometry?.diameter_mm != null)
+    sizes.push(p.geometry.diameter_mm + "mm");
+  return {
+    text,
+    part: partKey(searchText(p.part_number ?? "")),
+    tools: (text.match(/\bt\d+\b/g) ?? []).map(toolKey),
+    sizes,
+  };
+}
+
+function searchCatalog(items, input, index) {
+  const query = searchText(input);
+  if (!query) return items;
+  const words = query.split(/\s+/).map((word) => {
+    if (/^[\d./]+mm$/.test(word)) {
+      const size = sizeKey(word);
+      return (entry) => entry.sizes.includes(size);
+    }
+    if (/^t\d+$/.test(word)) {
+      const number = toolKey(word);
+      return (entry) => entry.tools.includes(number) || entry.part === word;
+    }
+    const part = partKey(word);
+    return (entry) =>
+      entry.text.includes(word) || (part && entry.part.includes(part));
+  });
+  const exact = [];
+  const matches = [];
+  const part = partKey(query);
+  for (const item of items) {
+    const entry = index.get(item.id);
+    if (!entry) continue;
+    if (part && part === entry.part) exact.push(item);
+    else if (words.every((test) => test(entry))) matches.push(item);
+  }
+  return exact.concat(matches);
 }
 function reportedKind(report) {
   const normalize = (text) => text?.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -261,6 +312,25 @@ class ShopPanel extends HTMLElement {
   #generation = 0;
   #items = [];
   #cards = new Map();
+  #searchIndex = new Map();
+  #galleryDirty = false;
+  // All names stay in the accessible list. Draw detailed SVGs only as they
+  // approach the viewport, once per card, without changing its dimensions.
+  #previews =
+    typeof IntersectionObserver === "function"
+      ? new IntersectionObserver(
+          (entries, observer) => {
+            for (const { target, isIntersecting } of entries) {
+              if (!isIntersecting || !target.isConnected) continue;
+              const cached = this.#cards.get(target.dataset.item);
+              if (cached?.card !== target) continue;
+              observer.unobserve(target);
+              cached.preview.replaceChildren(partPreview(cached.item));
+            }
+          },
+          { rootMargin: "480px 0px" },
+        )
+      : null;
   #active = "all";
   #role = "reader";
   #busy = false;
@@ -487,7 +557,10 @@ class ShopPanel extends HTMLElement {
     this.#role = "reader";
     this.cursor = undefined;
     this.#items = [];
+    this.#previews?.disconnect();
     this.#cards.clear();
+    this.#searchIndex.clear();
+    this.#galleryDirty = false;
     this.#fleet = { status: "not_connected", machines: [] };
   }
 
@@ -509,6 +582,7 @@ class ShopPanel extends HTMLElement {
     this.#get("problem").hidden = true;
     this.#shell.setStatus("Signed out");
     setNotice(this.#get("notice"), "");
+    this.#filterChoices();
     this.#reset();
     this.#nav.go("/", { replace: true });
     if (this.#standalone) this.#get("login").elements.credential.focus();
@@ -639,15 +713,6 @@ class ShopPanel extends HTMLElement {
         JSON.stringify(fleet) !== JSON.stringify(previous);
       this.#fleet = fleet;
       this.cursor = snapshot.cursor;
-      const live = new Set(snapshot.items.map((i) => i.id));
-      for (const id of this.#cards.keys())
-        if (!live.has(id)) this.#cards.delete(id);
-      this.#items = snapshot.items.sort(
-        (a, b) =>
-          a.product.name.localeCompare(b.product.name, undefined, {
-            numeric: true,
-          }) || a.id.localeCompare(b.id),
-      );
       this.#role = info.access;
       this.#auth = true;
       this.#get("login").hidden = true;
@@ -659,7 +724,7 @@ class ShopPanel extends HTMLElement {
         "ok",
       );
       if (changed) {
-        this.#render();
+        this.#updateCatalog(snapshot.items);
         this.#refreshRoute(previous, { force: first || accessChanged, items });
       }
       if (announce && !first)
@@ -698,9 +763,22 @@ class ShopPanel extends HTMLElement {
     this.#render();
   }
 
-  #render() {
-    const search = this.#get("search").value.trim().toLocaleLowerCase();
-    const kind = this.#get("kind").value;
+  #updateCatalog(items) {
+    this.#items = items.sort(
+      (a, b) =>
+        byName.compare(a.product.name, b.product.name) ||
+        a.id.localeCompare(b.id),
+    );
+    this.#searchIndex = new Map(
+      items.map((item) => [item.id, searchEntry(item, this.#fleet.machines)]),
+    );
+    for (const id of this.#cards.keys())
+      if (!this.#searchIndex.has(id)) this.#forgetCard(id);
+    this.#filterChoices();
+    this.#render();
+  }
+
+  #filterChoices() {
     const choices = (id, entries) => {
       const select = this.#get(id);
       const prior = select.value;
@@ -712,22 +790,37 @@ class ShopPanel extends HTMLElement {
         ...values.map((value) => new Option(value, value)),
       );
       select.value = values.includes(prior) ? prior : "";
-      return select.value;
     };
-    const maker = choices(
+    choices(
       "maker",
       this.#items.map((i) => i.product.manufacturer),
     );
-    const location = choices(
+    choices(
       "location",
       this.#items.map((i) => i.stock.details.location),
     );
-    const matched = this.#items.filter(
+  }
+
+  #render() {
+    this.#galleryDirty = this.#auth && this.#get("inventory").hidden;
+    if (this.#galleryDirty) return;
+    const kind = this.#get("kind").value;
+    const maker = this.#get("maker").value;
+    const location = this.#get("location").value;
+    const filtered = this.#items.filter(
       (i) =>
         (!kind || i.product.kind === kind) &&
         (!maker || i.product.manufacturer === maker) &&
-        (!location || i.stock.details.location === location) &&
-        matches(i, search, this.#fleet.machines),
+        (!location || i.stock.details.location === location),
+    );
+    // Keep text-only records together, but never demote an exact part number.
+    filtered.sort(
+      (a, b) => Number(!!role(b.product.kind)) - Number(!!role(a.product.kind)),
+    );
+    const matched = searchCatalog(
+      filtered,
+      this.#get("search").value,
+      this.#searchIndex,
     );
     const active = matched.filter((i) => !i.stock.retired);
     const subset = (id) => (id === "retired" ? matched : active);
@@ -745,10 +838,6 @@ class ShopPanel extends HTMLElement {
     );
     const selected = filters.find(([id]) => id === this.#active);
     const items = subset(this.#active).filter(selected[3]);
-    // As in Maintenance, keep text-only records together below the gallery.
-    items.sort(
-      (a, b) => Number(!!role(b.product.kind)) - Number(!!role(a.product.kind)),
-    );
     this.#get("result-count").textContent =
       items.length + (items.length === 1 ? " item" : " items");
     const focused = this.#root.activeElement?.dataset.item;
@@ -794,6 +883,14 @@ class ShopPanel extends HTMLElement {
     return this.#root.querySelector('[data-item="' + CSS.escape(id) + '"]');
   }
 
+  #forgetCard(id) {
+    const cached = this.#cards.get(id);
+    if (!cached) return;
+    this.#previews?.unobserve(cached.card);
+    cached.card.remove();
+    this.#cards.delete(id);
+  }
+
   #row(item) {
     const { stock: s, product: p } = item;
     const mounted = positions(item);
@@ -803,16 +900,17 @@ class ShopPanel extends HTMLElement {
         position.machine_id)
       : null;
     const cached = this.#cards.get(item.id);
-    if (cached?.revision === item.revision && cached.machine === machine)
+    if (cached?.item.revision === item.revision && cached.machine === machine)
       return cached.card;
-    cached?.card.remove();
+    this.#forgetCard(item.id);
+    const preview = role(p.kind) ? previewFrame() : null;
     const card = equipmentCard(
       this.#nav,
       "/item/" + item.id,
       "item-" + item.id,
       p.name,
       join(p.manufacturer, p.part_number),
-      partPreview(item),
+      preview,
     );
     card.dataset.item = item.id;
     const copy = card.querySelector(".equipment-card-copy");
@@ -853,7 +951,11 @@ class ShopPanel extends HTMLElement {
         badges.append(createStatusBadge("Reorder", "info"));
     }
     if (badges.childElementCount) card.append(badges);
-    this.#cards.set(item.id, { revision: item.revision, machine, card });
+    this.#cards.set(item.id, { item, machine, card, preview });
+    if (preview) {
+      if (this.#previews) this.#previews.observe(card);
+      else preview.append(partPreview(item));
+    }
     return card;
   }
 
@@ -875,6 +977,7 @@ class ShopPanel extends HTMLElement {
         this.#returnTo.startsWith("/machines"));
     const route = machines ? this.#route : this.#returnTo;
     this.#get("inventory").hidden = !this.#auth || behind;
+    if (this.#galleryDirty && !this.#get("inventory").hidden) this.#render();
     this.#get("machines").hidden = !this.#auth || !behind;
     this.#get("add").hidden =
       !this.#auth || behind || this.#role !== "operator";
@@ -1077,6 +1180,8 @@ class ShopPanel extends HTMLElement {
   }
 
   #partPicker(parent, machine, slot, onChoose) {
+    // Keep labels and search terms on the same snapshot across a slow refresh.
+    const index = this.#searchIndex;
     const wanted = reportedKind(slot?.report);
     const pending = (item) => item.unslotted?.includes(machine.id);
     const rank = (item) =>
@@ -1134,20 +1239,16 @@ class ShopPanel extends HTMLElement {
     const picker = createSearchPicker(parent, {
       label: "Matching inventory",
       search: (query) =>
-        candidates
-          .filter((item) =>
-            matches(item, query.toLocaleLowerCase(), this.#fleet.machines),
-          )
-          .map((item) => ({
-            id: item.id,
-            label: item.product.name,
-            description: join(
-              item.product.kind === wanted ? "Matches Haas type" : "",
-              partDetails(item),
-              ambiguous.has(identity(item)) ? item.id : "",
-              pending(item) ? "Position pending" : "",
-            ),
-          })),
+        searchCatalog(candidates, query, index).map((item) => ({
+          id: item.id,
+          label: item.product.name,
+          description: join(
+            item.product.kind === wanted ? "Matches Haas type" : "",
+            partDetails(item),
+            ambiguous.has(identity(item)) ? item.id : "",
+            pending(item) ? "Position pending" : "",
+          ),
+        })),
       onSelect: (option) => {
         const chosen = candidates.find((i) => i.id === option.id);
         if (!chosen) return;
@@ -1826,8 +1927,7 @@ class ShopPanel extends HTMLElement {
         return;
       // The committed response is authoritative even if the next refresh fails.
       const items = this.#items;
-      this.#items = items.filter((i) => i.id !== saved.id).concat(saved);
-      this.#render();
+      this.#updateCatalog(items.filter((i) => i.id !== saved.id).concat(saved));
       // Phone Back can navigate away from a disabled sheet during the save.
       if (stillEditing()) {
         if (

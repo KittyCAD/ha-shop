@@ -10,6 +10,8 @@ credentials in Home Assistant.
 ## Using it
 
 - In **Inventory**, search by name, part, location, serial, machine ID or slot.
+  Both Inventory and the pairing picker accept shorthand: `DR06` finds
+  `DR-06`, `3mm` finds `3 mm`, and `T04` finds `T4`.
   Filter by manufacturer, location, category and status. Add a bin of interchangeable
   pieces or an individual serialized asset.
 - **Machines** comes from [Haas Stats](https://github.com/KittyCAD/haas-stats).
