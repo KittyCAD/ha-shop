@@ -159,7 +159,9 @@ async fn imports_are_reviewed_and_not_usable_until_counted() {
         "merchant_address":"redacted","line_items":[{"item_name":"Stub drill","item_quantity":"3.0","unit_cost":"redacted"},
         {"description":"Mystery text","quantity":2},{"description":"Shipping"},{"description":"End mill","quantity":-2},
         {"item_name":"Vise","item_quantity":"box"},{"item_name":"drill name@example.invalid"},
-        {"item_name":"Drill","quantity":0}]}}]}]});
+        {"item_name":"Drill","quantity":0}]}},
+        {"receipt_uuid":"credit","structured_data":{"total_amount":"-2.0",
+          "line_items":[{"item_name":"Vise","item_quantity":1}]}}]}]});
     let data = serde_json::to_vec(&input).unwrap();
     let scan = || parse(run(cli().args(["ramp", "scan", "--input", "-"]), &data));
     let batch = scan();
@@ -246,22 +248,22 @@ fn agent_scan_walks_pages_deduplicates_and_drops_unrelated_data() {
         .unwrap();
     let fake = r#"
 set -e
-[ "$1 $2 $3 $4 $5 $6" = "--profile agent --env production --no-input --agent" ]
+[ "$1 $2 $3 $4 $5 $6" = "--profile $EXPECTED_PROFILE --env production --no-input --agent" ]
 [ -z "$SHOP_TOKEN$HOME_ASSISTANT_TOKEN" ]
 [ "$9" = "--json" ]
 body=$(cat)
 case "$7 $8" in
   'transactions list')
     case "$body" in
-      *cursor-two*) echo '{"data":[{"transactions":[{"merchant_name":"Sample shop","receipt_uuids":["one","two"]}]}],"pagination":null}' ;;
-      *) echo '{"data":[{"transactions":[{"merchant_name":"Example shop","receipt_uuids":["one"]},{"merchant_name":"other","receipt_uuids":["skip"]}]}],"pagination":{"next_cursor":"cursor-two"}}' ;;
+      *cursor-two*) echo '{"data":[{"transactions":[{"transaction_uuid":"tx","merchant_name":"Sample shop","receipt_uuids":["one","two"]}]}],"pagination":null}' ;;
+      *) echo '{"data":[{"transactions":[{"transaction_uuid":"tx","merchant_name":"Example shop","receipt_uuids":["one"]},{"merchant_name":"other","receipt_uuids":["skip"]},{"merchant_name":"Sample shop","amount_value":-1,"receipt_uuids":["refund"]}]}],"pagination":{"next_cursor":"cursor-two"}}' ;;
     esac ;;
   'receipts search')
-    echo '{"data":[{"receipts":[{"receipt_uuid":"two","transaction_uuid":"tx"}],"next_offset":null}]}' ;;
+    echo '{"data":[{"receipts":[{"receipt_uuid":"two","transaction_uuid":"tx"},{"receipt_uuid":"refund","transaction_uuid":"credit"}],"next_offset":null}]}' ;;
   'receipts get')
     case "$body" in
       *'"receipt_uuids":["one","two"]'*'"include_download_links":false'*)
-      echo '{"data":[{"receipts":[{"receipt_uuid":"one","structured_data":{"line_items":[{"description":"Example drill","quantity":3,"total":"secret"}]}},{"receipt_uuid":"two","structured_data":{"line_items":[{"name":"Example vise","quantity":1}]}}]}]}' ;;
+      echo '{"data":[{"receipts":[{"receipt_uuid":"one","structured_data":{"line_items":[{"description":"Example drill","quantity":3,"total":"secret"},{"item_name":"Duty surcharge"},{"item_name":"Returned drill set","item_total_price":-20},{"item_name":"Vise rebate","item_total_price":-5}]}},{"receipt_uuid":"two","structured_data":{"line_items":[{"name":"Example vise","quantity":1}]}}]}]}' ;;
       *) exit 1 ;;
     esac ;;
   *) exit 1 ;;
@@ -275,16 +277,229 @@ esac
         std::env::var("PATH").unwrap()
     );
     let mut cmd = cli();
-    cmd.env("SHOP_TOKEN", OP)
+    cmd.env("EXPECTED_PROFILE", "agent")
+        .env("SHOP_TOKEN", OP)
         .env("HOME_ASSISTANT_TOKEN", READ)
         .env("PATH", &path)
         .args(["ramp", "scan", "--merchant", "shop", "--search", "vise"]);
     let result = parse(run(&mut cmd, b""));
     assert_eq!(result["lines"].as_array().unwrap().len(), 2);
+    for line in result["lines"].as_array().unwrap() {
+        assert_eq!(line["source"]["purchase_key"], ha_shop::digest("tx"));
+    }
     assert!(!result.to_string().contains("secret"));
+    let mut google = cli();
+    google
+        .env("EXPECTED_PROFILE", "human")
+        .env("PATH", &path)
+        .args([
+            "ramp",
+            "scan",
+            "--profile",
+            "human",
+            "--merchant",
+            "shop",
+            "--search",
+            "vise",
+        ]);
+    assert_eq!(parse(run(&mut google, b"")), result);
     std::fs::write(&ramp,format!("#!{}\ncat >/dev/null\necho '{{\"error\":{{\"code\":401,\"message\":\"secret\"}},\"data\":[]}}'\nexit 1\n",shell.display())).unwrap();
     let denied = run(&mut cmd, b"");
     assert!(!denied.status.success() && denied.stdout.is_empty());
     let text = String::from_utf8_lossy(&denied.stderr);
     assert!(text.contains("not signed in") && !text.contains("secret"));
+    let denied = run(&mut google, b"");
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    let text = String::from_utf8_lossy(&denied.stderr);
+    assert!(text.contains("--profile human") && !text.contains("secret"));
+}
+fn receipt(id: &str, charge: &str, line_items: Value) -> Vec<u8> {
+    serde_json::to_vec(&json!({"data":[{"receipts":[{
+        "receipt_uuid":id, "transaction_uuid":charge,
+        "structured_data":{"merchant_name":"Shop tools","line_items":line_items}
+    }]}]}))
+    .unwrap()
+}
+fn scanned(data: &[u8]) -> Value {
+    parse(run(cli().args(["ramp", "scan", "--input", "-"]), data))
+}
+fn apply_batch(url: &str, key: &str, batch: &Value) -> Value {
+    let input = serde_json::to_vec(batch).unwrap();
+    let preview = invoke(url, &["ramp", "preview"], &input);
+    let applied = invoke(
+        url,
+        &[
+            "ramp",
+            "apply",
+            "--key",
+            key,
+            "--review",
+            preview["review"].as_str().unwrap(),
+        ],
+        &input,
+    );
+    assert_eq!(preview, applied);
+    applied
+}
+async fn operator(dir: &TempDir) -> (dropshot::HttpServer<std::sync::Arc<Context>>, String) {
+    let ctx = Context::new(store(dir).await)
+        .with_token(OP, Access::Operator)
+        .unwrap();
+    let server = api::start("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let url = format!("http://{}", server.local_addr());
+    (server, url)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_ramp_uploads_do_not_buy_the_same_tools_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, url) = operator(&dir).await;
+    let order = json!([{"item_name":"Stub drill", "item_quantity":2},
+                     {"item_name":"End mill", "item_quantity":1},
+                     {"item_name":"Stub drill", "item_quantity":2}]);
+    let first = receipt("private-a", "private-charge", order.clone());
+    let mut reviewed = scanned(&first);
+    reviewed["lines"][0]["name"] = json!("Reviewed tool");
+    let result = apply_batch(&url, "initial", &reviewed);
+    assert_eq!(invoke(&url, &["summary"], b"")["records"], 3);
+    let id = result["lines"][0]["item_id"].as_str().unwrap();
+    invoke(&url, &["count", id, "1"], b"");
+    server.close().await.unwrap();
+
+    let (server, url) = operator(&dir).await;
+    let copy = receipt(
+        "private-b",
+        "private-charge",
+        json!([
+            {"item_name":"End mill", "item_quantity":1},
+            {"item_name":"Stub drill","item_quantity":2},
+            {"item_name":"Stub drill","item_quantity":2}
+        ]),
+    );
+    let second = scanned(&copy);
+    assert!(!second.to_string().contains("private-"));
+    let repeated = apply_batch(&url, "another-scan", &second);
+    assert!(
+        repeated["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["decision"] == "duplicate")
+    );
+    assert_eq!(invoke(&url, &["summary"], b"")["records"], 3);
+    let current = invoke(&url, &["get", id], b"");
+    assert_eq!(current["stock"]["needs_count"], false);
+    assert_eq!(current["stock"]["pending"], 0);
+    for raw in [&first, &copy] {
+        let new = invoke(&url, &["ramp", "scan", "--new-only", "--input", "-"], raw);
+        assert_eq!(new["lines"], json!([]));
+    }
+    let other = receipt("another", "separate-charge", order);
+    let new = invoke(
+        &url,
+        &["ramp", "scan", "--new-only", "--input", "-"],
+        &other,
+    );
+    assert_eq!(new["lines"].as_array().unwrap().len(), 3);
+    let next = apply_batch(&url, "legitimate", &new);
+    assert!(
+        next["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["decision"] == "new")
+    );
+    server.close().await.unwrap();
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn changed_ocr_split_charges_and_distinct_deliveries_are_reviewed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, url) = operator(&dir).await;
+    let delivery = |id: &str, charge: &str, name: &str, n: u32| {
+        receipt(id, charge, json!([{"item_name":name, "item_quantity":n}]))
+    };
+    let first = scanned(&delivery("a", "card-1", "End mill", 2));
+    let original = apply_batch(&url, "initial", &first);
+    let id = original["lines"][0]["item_id"].as_str().unwrap();
+    let preview = |batch: &Value| {
+        invoke(
+            &url,
+            &["ramp", "preview"],
+            &serde_json::to_vec(batch).unwrap(),
+        )
+    };
+    for raw in [
+        delivery("a", "card-1", "End mill", 9),
+        delivery("b", "card-1", "End mill", 3),
+        delivery("c", "card-1", "Face mill", 1),
+    ] {
+        let batch = invoke(&url, &["ramp", "scan", "--new-only", "--input", "-"], &raw);
+        assert_eq!(preview(&batch)["lines"][0]["decision"], "conflict");
+    }
+    let mut split = scanned(&delivery("split", "card-2", "Carbide end mill", 2));
+    split["lines"][0]["resolution"] =
+        json!({"action":"duplicate_of","source_key":first["lines"][0]["source_key"]});
+    assert_eq!(
+        apply_batch(&url, "alias", &split)["lines"][0]["decision"],
+        "duplicate"
+    );
+    assert_eq!(invoke(&url, &["get", id], b"")["stock"]["pending"], 2);
+    let mut separate = scanned(&delivery("c", "card-1", "Face mill", 1));
+    separate["lines"][0]["resolution"] = json!({"action":"distinct"});
+    assert_eq!(
+        apply_batch(&url, "different", &separate)["lines"][0]["decision"],
+        "new"
+    );
+    assert_eq!(invoke(&url, &["summary"], b"")["records"], 2);
+    server.close().await.unwrap();
+    let (server, url) = operator(&dir).await;
+    let raw = delivery("split", "card-2", "Carbide end mill", 2);
+    let pending = invoke(&url, &["ramp", "scan", "--new-only", "--input", "-"], &raw);
+    assert_eq!(pending["lines"], json!([]));
+    let copy = scanned(&delivery(
+        "duplicate-split",
+        "card-2",
+        "Carbide end mill",
+        2,
+    ));
+    assert_eq!(
+        invoke(
+            &url,
+            &["ramp", "preview"],
+            &serde_json::to_vec(&copy).unwrap()
+        )["lines"][0]["decision"],
+        "duplicate"
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn baseline_receipt_keys_survive_the_source_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, url) = operator(&dir).await;
+    let upgraded = scanned(&receipt(
+        "legacy",
+        "payment",
+        json!([{"item_name":"Spot drill","quantity":1}]),
+    ));
+    let mut legacy = upgraded.clone();
+    legacy["lines"][0].as_object_mut().unwrap().remove("source");
+    apply_batch(&url, "old", &legacy);
+    let replay = apply_batch(&url, "new", &upgraded);
+    assert_eq!(replay["lines"][0]["decision"], "duplicate");
+    let rescan = receipt(
+        "legacy-upload",
+        "payment",
+        json!([{"item_name":"Spot drill","quantity":1}]),
+    );
+    assert_eq!(
+        invoke(
+            &url,
+            &["ramp", "scan", "--new-only", "--input", "-"],
+            &rescan
+        )["lines"],
+        json!([])
+    );
+    assert_eq!(invoke(&url, &["summary"], b"")["records"], 1);
+    server.close().await.unwrap();
 }

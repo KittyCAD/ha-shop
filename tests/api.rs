@@ -155,14 +155,16 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
     assert_eq!(added.status(), 200);
     assert_eq!(added.headers()[ETAG], "\"1\"");
     assert_eq!(added.headers()[CACHE_CONTROL], "no-store");
-    let denied = client
-        .post(format!("{root}/v1/imports/preview"))
-        .bearer_auth(reader)
-        .json(&json!({"lines":[]}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), 403);
+    for path in ["preview", "check"] {
+        let denied = client
+            .post(format!("{root}/v1/imports/{path}"))
+            .bearer_auth(reader)
+            .json(&json!({"lines":[]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), 403);
+    }
     let summary = client
         .get(format!("{root}/v1/summary"))
         .bearer_auth(reader)

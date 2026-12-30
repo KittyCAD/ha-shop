@@ -189,6 +189,7 @@ async def test_bridge_does_not_proxy_unlisted_routes_or_grant_writes_to_readers(
         )
     ).status == 403
     assert (await client.post(f"{PREFIX}/imports/preview", json={})).status == 403
+    assert (await client.post(f"{PREFIX}/imports/check", json={})).status == 403
     assert (
         await client.get(f"{PREFIX}/inventory?url=https://example.invalid")
     ).status == 400

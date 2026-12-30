@@ -74,6 +74,8 @@ fn line(index: u32) -> RampLine {
         part_number: Some("SP-05".into()),
         quantity: Some(5),
         item_id: None,
+        source: None,
+        resolution: None,
     }
 }
 
@@ -428,6 +430,8 @@ async fn query_plans_on_representative_inventory() {
         WITH RECURSIVE history(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<10)
           INSERT INTO events(item_id,actor,action,snapshot) SELECT i.id,'test','received',i.state FROM inventory i, history;
         INSERT INTO ramp_lines SELECT 'line'||id,'v',id FROM inventory;
+        INSERT INTO ramp_sources SELECT source_key,source_key,'doc'||(rowid/5),rowid%5,
+          'charge'||(rowid/10),'entry'||(rowid%5),'scan'||rowid FROM ramp_lines;
         INSERT INTO operations SELECT 'operator',id,'v',state FROM inventory;
         COMMIT;
         ANALYZE;").execute(&mut *db).await.unwrap();
@@ -439,6 +443,22 @@ async fn query_plans_on_representative_inventory() {
         ("global feed", FEED, "INTEGER PRIMARY KEY"),
         ("undo", LAST_TWO, "item_events"),
         ("receipt", FIND_LINE, "sqlite_autoindex_ramp_lines"),
+        (
+            "reordered",
+            provenance::SAME_RECEIPT,
+            "ramp_receipt_identity",
+        ),
+        (
+            "charge",
+            provenance::SAME_PURCHASE,
+            "ramp_purchase_identity",
+        ),
+        (
+            "another attachment",
+            provenance::OTHER_ATTACHMENT,
+            "ramp_purchase_identity",
+        ),
+        ("provenance", provenance::SAVE_SOURCE, ""),
         ("retry", REPLAY, "PRIMARY KEY"),
         ("product", FIND_PRODUCT, "sqlite_autoindex_products"),
         ("part", FIND_PART, "sqlite_autoindex_products"),
@@ -468,6 +488,9 @@ async fn query_plans_on_representative_inventory() {
             .join(" | ");
         println!("{name}: {plan}");
         assert!(plan.contains(expected), "{name}: {plan}");
+        if sql == FIND_LINE {
+            assert!(plan.contains("sqlite_autoindex_ramp_sources"));
+        }
         if [SINGLE, ALL, MOUNTED].contains(&sql) {
             assert!(plan.contains("mounted_items"));
             assert!(!plan.contains("TEMP B-TREE"), "{plan}");

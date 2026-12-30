@@ -1,11 +1,11 @@
 //! Read-only adapter. Raw receipts stay in this process and never go to Shop.
-//! The live path is deliberately fixed to Ramp's production agent profile.
+//! Production only. Never retry under a different Ramp identity.
 use anyhow::{Context as _, Result, bail, ensure};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use ha_shop::{
     digest,
     model::Kind,
-    ramp::{RampBatch, RampLine},
+    ramp::{Checked, Decision, RampBatch, RampLine, Source, SourceCheck, SourceChecks},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -15,8 +15,28 @@ use std::{
     process::{Command, Stdio},
 };
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum Profile {
+    Agent,
+    Human,
+}
+impl Profile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Human => "human",
+        }
+    }
+}
+
 #[derive(Args)]
 pub(crate) struct Scan {
+    /// Explicit Ramp identity. Use human for a read-only Google/SSO login.
+    #[arg(long, value_enum, default_value = "agent", conflicts_with = "input")]
+    profile: Profile,
+    /// Check only opaque keys against Shop. Omit confirmed duplicates, keep conflicts.
+    #[arg(long)]
+    pub(super) new_only: bool,
     /// Use a private Ramp receipts get JSON response instead of calling Ramp.
     #[arg(long,conflicts_with_all=["start_at","end_at","search","merchant","all_receipts"])]
     input: Option<PathBuf>,
@@ -58,11 +78,12 @@ struct Page {
 }
 #[derive(Deserialize)]
 struct Transaction {
+    transaction_uuid: Option<String>,
     merchant_name: Option<String>,
     spend_allocation_name: Option<String>,
     receipt_uuids: Option<Vec<String>>,
     state: Option<String>,
-    amount_value: Option<String>,
+    amount_value: Option<Amount>,
 }
 #[derive(Deserialize)]
 struct ReceiptPage {
@@ -79,6 +100,7 @@ struct Receipt {
 #[derive(Deserialize)]
 struct Structured {
     merchant_name: Option<String>,
+    total_amount: Option<Amount>,
     line_items: Option<Vec<Option<Line>>>,
 }
 #[derive(Deserialize)]
@@ -87,6 +109,7 @@ struct Line {
     description: Option<String>,
     name: Option<String>,
     item_quantity: Option<Amount>,
+    item_total_price: Option<Amount>,
     quantity: Option<Amount>,
     manufacturer: Option<String>,
     part_number: Option<String>,
@@ -96,6 +119,15 @@ struct Line {
 enum Amount {
     Text(String),
     Number(f64),
+}
+
+impl Amount {
+    fn number(self) -> Option<f64> {
+        match self {
+            Self::Text(raw) => raw.trim().parse().ok(),
+            Self::Number(number) => Some(number),
+        }
+    }
 }
 
 const PURPOSE: &str = "Find shop tools and workholding on receipts for a physical inventory review";
@@ -132,7 +164,8 @@ struct Lookup<'a> {
     include_download_links: bool,
 }
 
-fn agent<T: DeserializeOwned>(
+fn ramp<T: DeserializeOwned>(
+    profile: Profile,
     resource: &str,
     operation: &str,
     body: &impl Serialize,
@@ -141,7 +174,7 @@ fn agent<T: DeserializeOwned>(
     let mut child = Command::new("ramp")
         .args([
             "--profile",
-            "agent",
+            profile.name(),
             "--env",
             "production",
             "--no-input",
@@ -151,6 +184,7 @@ fn agent<T: DeserializeOwned>(
             "--json",
             "-",
         ])
+        .env_remove("RAMP_ACCESS_TOKEN")
         .env_remove("HOME_ASSISTANT_TOKEN")
         .env_remove("HOME_ASSISTANT_TOKEN_FILE")
         .env_remove("SHOP_TOKEN")
@@ -166,12 +200,18 @@ fn agent<T: DeserializeOwned>(
         .context("open Ramp CLI input")?
         .write_all(&bytes);
     let output = child.wait_with_output().context("read Ramp CLI response")?;
-    let envelope:Envelope<T>=serde_json::from_slice(&output.stdout).map_err(|_|anyhow::anyhow!(
-        "Ramp {resource} {operation}: unexpected response; check the CLI version, agent profile and receipt permissions"
-    ))?;
+    let envelope: Envelope<T> = serde_json::from_slice(&output.stdout).map_err(|_| {
+        anyhow::anyhow!(
+            "Ramp {resource} {operation}: unexpected response; check the CLI version, selected profile and receipt permissions"
+        )
+    })?;
     if let Some(error) = envelope.error {
         if error.code == 401 {
-            bail!("Ramp production agent is not signed in; check ramp --profile agent auth status");
+            bail!(
+                "Ramp production profile {} is not signed in; check ramp --profile {} --env production auth status",
+                profile.name(),
+                profile.name()
+            );
         }
         bail!(
             "Ramp {resource} {operation} failed ({}); no batch emitted",
@@ -194,6 +234,7 @@ fn supplier(name: &str, extra: &[String]) -> bool {
         "haas automation",
         "haas tool",
         "msc industrial",
+        "industrial supply",
         "mscdirect",
         "mcmaster",
         "grainger",
@@ -217,6 +258,7 @@ fn supplier(name: &str, extra: &[String]) -> bool {
         "5th axis",
         "auto cribs",
         "machine shop",
+        "machine tools",
         "machining",
         "shop tool",
         "workholding",
@@ -320,6 +362,13 @@ fn clean(value: Option<String>, maximum: usize) -> Option<String> {
     .then_some(s)
 }
 fn candidate(receipt: &str, index: usize, line: Line, known_supplier: bool) -> Option<RampLine> {
+    if line
+        .item_total_price
+        .and_then(Amount::number)
+        .is_some_and(|n| n < 0.)
+    {
+        return None;
+    }
     let name = clean(line.item_name.or(line.description).or(line.name), 220)?;
     let normalized = name.to_lowercase();
     if [
@@ -346,6 +395,8 @@ fn candidate(receipt: &str, index: usize, line: Line, known_supplier: bool) -> O
         "balance",
         "fee",
         "surcharge",
+        "duty ",
+        "tariff ",
     ]
     .iter()
     .any(|s| normalized.starts_with(s))
@@ -356,11 +407,10 @@ fn candidate(receipt: &str, index: usize, line: Line, known_supplier: bool) -> O
     if kind == Kind::Other && !known_supplier {
         return None;
     }
-    let units = match line.item_quantity.or(line.quantity) {
-        Some(Amount::Number(number)) => Some(number),
-        Some(Amount::Text(raw)) => raw.trim().parse::<f64>().ok(),
-        None => None,
-    };
+    let units = line
+        .item_quantity
+        .or(line.quantity)
+        .and_then(Amount::number);
     if units.is_some_and(|n| n <= 0.) {
         return None;
     }
@@ -376,7 +426,45 @@ fn candidate(receipt: &str, index: usize, line: Line, known_supplier: bool) -> O
         manufacturer: clean(line.manufacturer, 128),
         part_number: clean(line.part_number, 128),
         item_id: None,
+        source: None,
+        resolution: None,
     })
+}
+
+// Receipts get does not include the parent card transaction. Carry that
+// association from the ledger walk without copying the provider's UUID.
+#[derive(Default)]
+struct Reference {
+    known: bool,
+    purchases: BTreeSet<String>,
+}
+impl Reference {
+    fn observe(&mut self, known: bool, purchase: Option<String>) {
+        self.known |= known;
+        self.purchases.extend(purchase);
+    }
+    fn purchase(&self) -> Option<String> {
+        if self.purchases.len() == 1 {
+            self.purchases.first().cloned()
+        } else {
+            None
+        }
+    }
+}
+
+impl Receipt {
+    fn purchase(&self) -> Option<String> {
+        self.transaction_uuid
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(digest)
+            .or_else(|| {
+                self.reimbursement_uuid
+                    .as_deref()
+                    .filter(|id| !id.is_empty())
+                    .map(|id| digest(format!("ramp:reimbursement:v1:{id}")))
+            })
+    }
 }
 
 #[derive(Default)]
@@ -387,7 +475,12 @@ struct Review {
     skipped: usize,
 }
 impl Review {
-    fn read(&mut self, receipt: Receipt, supplier_hint: bool, extra: &[String]) -> Result<()> {
+    fn read(
+        &mut self,
+        receipt: Receipt,
+        reference: Option<&Reference>,
+        extra: &[String],
+    ) -> Result<()> {
         ensure!(
             !receipt.receipt_uuid.is_empty(),
             "Ramp returned a receipt without an ID"
@@ -395,23 +488,46 @@ impl Review {
         if !self.receipts.insert(receipt.receipt_uuid.clone()) {
             return Ok(());
         }
-        let known = supplier_hint
-            || receipt
-                .structured_data
-                .as_ref()
-                .and_then(|d| d.merchant_name.as_deref())
-                .is_some_and(|s| supplier(s, extra));
-        let Some(lines) = receipt
-            .structured_data
-            .and_then(|d| d.line_items)
-            .filter(|v| !v.is_empty())
-        else {
+        let purchase_key = reference
+            .filter(|r| !r.purchases.is_empty())
+            .map_or_else(|| receipt.purchase(), Reference::purchase);
+        let receipt_key = digest(format!("ramp:document:v1:{}", receipt.receipt_uuid));
+        let Some(doc) = receipt.structured_data else {
             self.missing_lines += 1;
             return Ok(());
         };
+        let known = reference.is_some_and(|r| r.known)
+            || doc
+                .merchant_name
+                .as_deref()
+                .is_some_and(|s| supplier(s, extra));
+        let refund = doc
+            .total_amount
+            .and_then(Amount::number)
+            .is_some_and(|n| n < 0.);
+        let Some(lines) = doc.line_items.filter(|v| !v.is_empty()) else {
+            self.missing_lines += 1;
+            return Ok(());
+        };
+        if refund {
+            self.skipped += lines.len();
+            return Ok(());
+        }
+        let mut occurrences = BTreeMap::new();
         for (index, line) in lines.into_iter().enumerate() {
-            if let Some(line) = line.and_then(|l| candidate(&receipt.receipt_uuid, index, l, known))
+            if let Some(mut line) =
+                line.and_then(|l| candidate(&receipt.receipt_uuid, index, l, known))
             {
+                let identity = line.identity();
+                let count = occurrences.entry(identity.clone()).or_insert(0_usize);
+                line.source = Some(Source {
+                    receipt_key: receipt_key.clone(),
+                    line_index: u32::try_from(index)?,
+                    purchase_key: purchase_key.clone(),
+                    line_key: digest(format!("ramp:row:v1:{identity}:{count}")),
+                    scan_key: line.scan_key(),
+                });
+                *count += 1;
                 self.lines.push(line);
             } else {
                 self.skipped += 1;
@@ -421,20 +537,22 @@ impl Review {
     }
 }
 
-fn references(scan: &Scan) -> Result<BTreeMap<String, bool>> {
-    let mut ids = BTreeMap::new();
+fn references(scan: &Scan) -> Result<BTreeMap<String, Reference>> {
+    let mut ids: BTreeMap<String, Reference> = BTreeMap::new();
+    let mut excluded_receipts = BTreeSet::new();
     let mut visited = BTreeSet::new();
     let mut cursor = None;
     let (mut transactions, mut missing, mut excluded) = (0, 0, 0);
     loop {
-        let page = agent::<Page>(
+        let page = ramp::<Page>(
+            scan.profile,
             "transactions",
             "list",
             &PurchaseQuery {
                 rationale: PURPOSE,
                 transactions_to_retrieve: "all_transactions_across_entire_business",
                 state: "cleared",
-                page_size: 100,
+                page_size: 200,
                 details_to_include_in_response: ["transaction_documentation_and_missing_items"],
                 start_at: scan.start_at.as_deref(),
                 end_at: scan.end_at.as_deref(),
@@ -451,13 +569,17 @@ fn references(scan: &Scan) -> Result<BTreeMap<String, bool>> {
                 .iter()
                 .flatten()
                 .any(|name| supplier(name, &scan.merchant));
-            if (!relevant && !scan.all_receipts)
-                || tx.state.is_some_and(|s| !s.eq_ignore_ascii_case("cleared"))
+            if tx.state.is_some_and(|s| !s.eq_ignore_ascii_case("cleared"))
                 || tx
                     .amount_value
-                    .and_then(|s| s.parse::<f64>().ok())
+                    .and_then(Amount::number)
                     .is_some_and(|n| n <= 0.)
             {
+                excluded_receipts.extend(tx.receipt_uuids.unwrap_or_default());
+                excluded += 1;
+                continue;
+            }
+            if !relevant && !scan.all_receipts {
                 excluded += 1;
                 continue;
             }
@@ -465,10 +587,11 @@ fn references(scan: &Scan) -> Result<BTreeMap<String, bool>> {
                 missing += 1;
                 continue;
             };
+            let purchase = tx.transaction_uuid.filter(|id| !id.is_empty()).map(digest);
             for id in references {
                 ids.entry(id)
-                    .and_modify(|value| *value |= relevant)
-                    .or_insert(relevant);
+                    .or_default()
+                    .observe(relevant, purchase.clone());
             }
         }
         let Some(next) = next.filter(|s| !s.is_empty()) else {
@@ -487,7 +610,8 @@ fn references(scan: &Scan) -> Result<BTreeMap<String, bool>> {
         let mut offset = 0;
         let mut matches = 0;
         loop {
-            let response = agent::<ReceiptPage>(
+            let response = ramp::<ReceiptPage>(
+                scan.profile,
                 "receipts",
                 "search",
                 &Search {
@@ -503,8 +627,12 @@ fn references(scan: &Scan) -> Result<BTreeMap<String, bool>> {
             let next = response.data.last().and_then(|p| p.next_offset);
             for receipt in response.data.into_iter().flat_map(|p| p.receipts) {
                 matches += 1;
-                if receipt.transaction_uuid.is_some() || receipt.reimbursement_uuid.is_some() {
-                    ids.entry(receipt.receipt_uuid).or_insert(false);
+                if let Some(purchase) = receipt.purchase()
+                    && !excluded_receipts.contains(&receipt.receipt_uuid)
+                {
+                    ids.entry(receipt.receipt_uuid)
+                        .or_default()
+                        .observe(false, Some(purchase));
                 }
             }
             let Some(next) = next else {
@@ -523,7 +651,7 @@ fn references(scan: &Scan) -> Result<BTreeMap<String, bool>> {
     Ok(ids)
 }
 
-pub(crate) fn scan(scan: &Scan) -> Result<()> {
+pub(crate) async fn scan(scan: &Scan, api: Option<&super::Api>) -> Result<()> {
     let mut review = Review::default();
     if let Some(file) = &scan.input {
         let response: Envelope<ReceiptPage> = super::read(file)?;
@@ -533,14 +661,15 @@ pub(crate) fn scan(scan: &Scan) -> Result<()> {
         );
         for page in response.data {
             for receipt in page.receipts {
-                review.read(receipt, false, &scan.merchant)?;
+                review.read(receipt, None, &scan.merchant)?;
             }
         }
     } else {
         let ids = references(scan)?;
         let keys = ids.keys().cloned().collect::<Vec<_>>();
-        for chunk in keys.chunks(10) {
-            let response = agent::<ReceiptPage>(
+        for chunk in keys.chunks(25) {
+            let response = ramp::<ReceiptPage>(
+                scan.profile,
                 "receipts",
                 "get",
                 &Lookup {
@@ -554,8 +683,8 @@ pub(crate) fn scan(scan: &Scan) -> Result<()> {
                     chunk.contains(&receipt.receipt_uuid),
                     "unexpected Ramp receipt ID"
                 );
-                let known = ids.get(&receipt.receipt_uuid).copied().unwrap_or_default();
-                review.read(receipt, known, &scan.merchant)?;
+                let reference = ids.get(&receipt.receipt_uuid);
+                review.read(receipt, reference, &scan.merchant)?;
             }
             ensure!(
                 chunk.iter().all(|id| review.receipts.contains(id)),
@@ -570,11 +699,57 @@ pub(crate) fn scan(scan: &Scan) -> Result<()> {
         review.skipped,
         review.lines.len()
     );
-    review.lines.sort_by(|a, b| a.source_key.cmp(&b.source_key));
+    review.lines.sort_by(|a, b| {
+        a.source
+            .as_ref()
+            .map(|s| (&s.receipt_key, s.line_index))
+            .cmp(&b.source.as_ref().map(|s| (&s.receipt_key, s.line_index)))
+    });
+    if let Some(api) = api {
+        review.lines = pending(api, review.lines).await?;
+    }
     if review.lines.len() > 500 {
         eprintln!("Split the reviewed batch into groups of at most 500 lines.");
     }
     super::output(&RampBatch {
         lines: review.lines,
     })
+}
+
+async fn pending(api: &super::Api, lines: Vec<RampLine>) -> Result<Vec<RampLine>> {
+    let mut already_seen = 0;
+    let mut uncertain = 0;
+    let mut keep = Vec::new();
+    for chunk in lines.chunks(500) {
+        let queries = chunk
+            .iter()
+            .map(|line| {
+                Ok(SourceCheck {
+                    source_key: line.source_key.clone(),
+                    source: line.source.clone().context("missing Ramp source")?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let checked = super::send::<Checked>(
+            api.request(reqwest::Method::POST, "/imports/check")
+                .json(&SourceChecks { lines: queries }),
+        )
+        .await?;
+        ensure!(
+            checked.decisions.len() == chunk.len(),
+            "incomplete source check; no batch emitted"
+        );
+        for (line, decision) in chunk.iter().zip(checked.decisions) {
+            if decision == Decision::Duplicate {
+                already_seen += 1;
+            } else {
+                uncertain += usize::from(decision == Decision::Conflict);
+                keep.push(line.clone());
+            }
+        }
+    }
+    eprintln!(
+        "{already_seen} confirmed duplicates omitted; {uncertain} possible conflicts kept for review."
+    );
+    Ok(keep)
 }

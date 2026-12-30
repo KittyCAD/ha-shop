@@ -229,7 +229,7 @@ struct Placement {
 }
 #[derive(Subcommand)]
 enum Ramp {
-    /// Read available receipts with the local production agent. No Shop writes.
+    /// Read receipts with the local Ramp CLI in agent mode. No Shop writes.
     Scan(intake::Scan),
     /// Propose changes from a sanitized batch without modifying inventory.
     Preview(Input),
@@ -588,8 +588,9 @@ async fn main() -> Result<()> {
     if let Command::Ramp {
         action: Ramp::Scan(options),
     } = &cli.command
+        && !options.new_only
     {
-        return intake::scan(options);
+        return intake::scan(options, None).await;
     }
     let api = Api::new(&cli)?;
     match cli.command {
@@ -745,7 +746,7 @@ async fn main() -> Result<()> {
         ),
         Command::Changes(page) => output(&send::<Changes>(api.get("/changes").query(&page)).await?),
         Command::Ramp { action } => match action {
-            Ramp::Scan(scan) => intake::scan(&scan),
+            Ramp::Scan(scan) => intake::scan(&scan, Some(&api)).await,
             Ramp::Preview(input) => output(
                 &send::<Preview>(api.request(Method::POST, "/imports/preview").json(&read::<
                     ha_shop::ramp::RampBatch,

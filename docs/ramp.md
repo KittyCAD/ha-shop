@@ -1,9 +1,16 @@
 # Ramp receipt intake
 
 Ramp is the only purchase importer. It runs on the operator's machine using
-the **production agent** profile of the Ramp CLI. It needs access to read the
-relevant transactions and receipts. It does not open a browser, switch profiles,
-use the human profile, download receipt files or write to Ramp.
+the Ramp CLI in production with machine-readable output. It needs read access to
+transactions and receipts. Scans do not open a browser, download receipt files,
+write to Ramp or switch between credentials. Only one profile is used per scan:
+
+- **Standalone agent** (default): use the existing agent login.
+- **Google or other SSO**: sign in with
+  `ramp --env production auth login --read-only`. Verify the work account with
+  `ramp --env production --profile human users me --rationale 'Check the work account before inventory intake'`, then explicitly pass
+  `--profile human` to `ha-shop ramp scan`. The CLI still uses Ramp's agent
+  output mode. It never falls back to a human login when an agent fails.
 
 ## Backfill
 
@@ -14,6 +21,7 @@ for the native or HA transport is described in the [README](../README.md).
 umask 077
 review_dir="$(mktemp -d)"
 ramp --profile agent --env production --no-input auth status
+# For SSO, check --profile human above and add --profile human to the scan.
 ha-shop ramp scan --all-receipts \
     --search 'CNC end mills, drills, collets and holders' \
     --search 'LANG Technik clamping, vises, jaws and plates' \
@@ -32,10 +40,40 @@ refer to transaction time for card purchases and upload time for OCR search.
 
 For a previously fetched private `ramp receipts get` JSON response, run
 `ha-shop ramp scan --input /path/to/private-response`. A scan does not
-contact Shop. Its stderr summary identifies non-itemized receipts, missing
+contact Shop unless you opt into the source check below. Its stderr summary identifies non-itemized receipts, missing
 metadata and excluded lines. A provider failure stops the run rather than
 presenting a partial scan as complete. Access limitations, returns, missing
 attachments and unstructured receipts still require reconciliation.
+
+## Repeat scans
+
+Use `ha-shop ramp scan --new-only` with the same profile and filters. It sends
+only opaque source keys and line positions to `POST /v1/imports/check` using
+the operator's Shop connection. It omits confirmed duplicates and leaves
+uncertain lines in the review file. A check never writes to Shop. Regardless
+of this flag, preview and apply enforce the same ledger inside the transaction.
+
+Shop remembers the receipt, original row, observed contents, and parent
+transaction or reimbursement as hashes, not provider IDs. The same line is
+recognized after a reviewer renames it or counts the bin. Two identical lines
+on one receipt are two purchases. A second upload on that payment with the
+same lines, even in another order, is a duplicate. A repeat order on another
+payment is **not** a duplicate just because the SKU matches.
+
+Keep `source_key` and `source` intact. To resolve another attachment after
+checking it against the original in Ramp, set `resolution` on the affected line:
+
+- `{"action":"duplicate_of","source_key":"<original line key>"}` links an
+  alternate scan, including across split charges. Put the original first or
+  use a previously applied source key. Do not set `item_id` on an alias.
+- `{"action":"distinct"}` confirms a separate delivery on that same payment.
+  It cannot overwrite a changed row at an already recorded receipt position.
+
+Re-preview before applying. Linked scans add no quantity or stock event.
+Never assume a different description on the same charge is the same item:
+the prior source in a conflict is context, not a recommendation. A saved
+`receipts get` response may lack the parent transaction; prefer a live scan
+for comparison across attachments. Legacy receipt keys continue to work.
 
 ## Review before writing
 
