@@ -1,0 +1,13 @@
+{
+  "autodeskProduct": "Fusion360",
+  "type": "addin",
+  "id": "2cacc59d-2008-47ac-925d-23df65ceeeb5",
+  "author": "KittyCAD",
+  "description": {
+    "": "Sync confirmed Home Assistant Shop inventory to a dedicated local CAM library."
+  },
+  "version": "0.1.0",
+  "runOnStartup": false,
+  "supportedOS": "windows|mac",
+  "editEnabled": true
+}

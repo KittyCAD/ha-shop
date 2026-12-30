@@ -22,7 +22,7 @@ dev = [
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
-testpaths = ["tests_ha", "tests_frontend"]
+testpaths = ["tests_ha", "tests_frontend", "tests_fusion"]
 addopts = "--strict-markers -p no:respx"
 
 [tool.ruff]
@@ -31,6 +31,7 @@ line-length = 88
 
 [tool.ruff.per-file-target-version]
 "scripts/*" = "py311"
+"fusion/ShopSync/*.py" = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "ASYNC", "ANN"]

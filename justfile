@@ -24,10 +24,10 @@ integration-zip:
 
 ha: integration-zip
     cargo build --locked
-    uv run --frozen ruff check custom_components tests_ha tests_frontend scripts
-    uv run --frozen ruff format --check custom_components tests_ha tests_frontend scripts
-    uv run --frozen ty check --error-on-warning custom_components tests_ha tests_frontend
-    uv run --frozen pytest -q tests_ha
+    uv run --frozen ruff check custom_components tests_ha tests_frontend scripts fusion tests_fusion
+    uv run --frozen ruff format --check custom_components tests_ha tests_frontend scripts fusion tests_fusion
+    uv run --frozen ty check --error-on-warning custom_components tests_ha tests_frontend fusion/ShopSync/sync.py tests_fusion
+    uv run --frozen pytest -q tests_ha tests_fusion
 
 check: public-tree versions rust ha
     actionlint

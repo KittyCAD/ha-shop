@@ -28,6 +28,7 @@ BUILD_DIRECTORIES = {
     "target",
 }
 FORBIDDEN_NAMES = {
+    "bindings.json",
     "items.json",
     "inventory.json",
     "receipts.json",
@@ -107,8 +108,10 @@ def inspect(path: str, data: bytes) -> set[str]:
     name = Path(path).name.lower()
     if any(component.lower() in PRIVATE_DIRECTORIES for component in components[:-1]):
         categories.add("private or runtime directory")
-    if name in FORBIDDEN_NAMES or any(
-        name.endswith(suffix) for suffix in FORBIDDEN_SUFFIXES
+    if (
+        name in FORBIDDEN_NAMES
+        or Path(path).match("managed-*.json")
+        or any(name.endswith(suffix) for suffix in FORBIDDEN_SUFFIXES)
     ):
         categories.add("private or runtime file")
     if name.startswith(".env.") and name != ".env.example":
