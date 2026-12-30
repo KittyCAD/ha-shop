@@ -14,7 +14,7 @@ use tokio::sync::RwLock;
 
 use crate::{
     error::Error,
-    model::{Item, Mount, Placement, identifier, text},
+    model::{ExpectedTool, Item, Mount, Placement, identifier, text},
 };
 
 const MAX_AGE: Duration = Duration::from_secs(75);
@@ -143,20 +143,33 @@ impl From<Enrollment> for Machine {
         }
         let mut rows = BTreeMap::new();
         let mut seen = BTreeSet::new();
+        let mut mill_pockets = BTreeMap::new();
+        let mut ambiguous = false;
         for entry in table.tools {
             let Some(n) = number(&entry.tool_id) else {
                 continue;
             };
-            // Conflicting entries cannot be resolved by taking the last one.
-            if !seen.insert(n) {
-                rows.remove(&n);
-                continue;
-            }
             let (active, pocket) = match (entry.state, entry.pocket) {
                 (State::Active, Some(0)) => (true, None),
                 (State::InPocket, Some(p)) if p > 0 => (false, Some(p)),
                 _ => continue,
             };
+            // Neither the first nor the last conflicting report can be trusted.
+            // On a mill the spindle (pocket zero) is also a unique position.
+            let unique_number = seen.insert(n);
+            let previous = if table.table_kind == TableKind::Mill {
+                mill_pockets.insert(pocket.unwrap_or_default(), n)
+            } else {
+                None
+            };
+            if !unique_number || previous.is_some() {
+                ambiguous = true;
+                rows.remove(&n);
+                if let Some(other) = previous {
+                    rows.remove(&other);
+                }
+                continue;
+            }
             rows.insert(
                 n,
                 Tool {
@@ -169,8 +182,9 @@ impl From<Enrollment> for Machine {
             );
         }
         // A lathe with all zero entries or a missing array is not empty.
-        m.table_complete = (rows.len() as u64 + u64::from(table.unassigned_tool_count))
-            == u64::from(table.raw_slot_count);
+        m.table_complete = !ambiguous
+            && (rows.len() as u64 + u64::from(table.unassigned_tool_count))
+                == u64::from(table.raw_slot_count);
         if !rows.is_empty() || m.table_complete {
             m.tools = Some(rows.into_values().collect());
         }
@@ -182,45 +196,66 @@ impl Machine {
     fn reported(&self, slot: &str) -> Option<&Tool> {
         self.tools.as_ref()?.iter().find(|t| t.slot == slot)
     }
-    fn changed(&self, p: &Placement) -> bool {
+    fn changed(&self, p: &Placement, role: &str) -> bool {
         match self.reported(&p.slot) {
-            Some(t) => p
-                .paired_type
-                .as_ref()
-                .zip(t.tool_type.as_ref())
-                .is_some_and(|(a, b)| a != b),
+            Some(t) => {
+                role == "cutter"
+                    && p.paired_type
+                        .as_ref()
+                        .zip(t.tool_type.as_ref())
+                        .is_some_and(|(a, b)| a != b)
+            }
             None => self.table_complete,
         }
     }
 }
 
 impl Fleet {
-    pub fn placement_type(&self, position: &Mount, role: &str) -> Result<Option<String>, Error> {
+    pub fn enrolled(&self, id: &str) -> Result<&Machine, Error> {
         if self.status != Feed::Current {
             return Err(Error::Conflict("Haas Stats enrollment is unavailable"));
         }
-        let m = self
-            .machines
+        self.machines
             .iter()
-            .find(|m| m.id == position.machine_id)
-            .ok_or(Error::Conflict("select a machine enrolled in Haas Stats"))?;
+            .find(|m| m.id == id)
+            .ok_or(Error::Conflict("select a machine enrolled in Haas Stats"))
+    }
+
+    pub fn placement_type(
+        &self,
+        position: &Mount,
+        role: &str,
+        expected: Option<&ExpectedTool>,
+    ) -> Result<Option<String>, Error> {
+        let m = self.enrolled(&position.machine_id)?;
         if role == "fixture" {
-            return Ok(None);
+            return if expected.is_some() {
+                Err(Error::Invalid("a fixture has no reported tool"))
+            } else {
+                Ok(None)
+            };
         }
         if number(&position.slot).is_none() {
             return Err(Error::Invalid("select a positive tool number, e.g. T7"));
         }
-        if let Some(t) = m.reported(&position.slot) {
-            Ok(t.tool_type.clone())
-        } else if m.tools.is_some() {
-            Err(Error::Conflict(
-                "tool number not reported by Haas Stats; refresh the machine",
-            ))
-        } else {
-            // With no table the operator may still confirm a physical placement.
-            // This never fabricates a controller observation.
-            Ok(None)
+        let reported = m.reported(&position.slot);
+        if let Some(expected) = expected
+            && reported.is_none_or(|tool| tool.tool_type != expected.tool_type)
+        {
+            return Err(Error::Conflict(
+                "the reported tool changed; refresh the machine",
+            ));
         }
+        if reported.is_none() && m.tools.is_some() {
+            return Err(Error::Conflict(
+                "tool number not reported by Haas Stats; refresh the machine",
+            ));
+        }
+        // A physical observation with no table never fabricates a live report.
+        // The reported cutter type is not a property of the holder.
+        Ok(reported
+            .filter(|_| role == "cutter")
+            .and_then(|tool| tool.tool_type.clone()))
     }
 
     pub fn with_pairings(self, id: &str, paired: Vec<Item>) -> Result<MachineTools, Error> {
@@ -231,11 +266,12 @@ impl Fleet {
         let mut needs_review = BTreeSet::new();
         if let Some(m) = &machine {
             for item in &paired {
-                if item.product.kind.role()? == "fixture" {
+                let role = item.product.kind.role()?;
+                if role == "fixture" {
                     continue;
                 }
                 for p in &item.mounts {
-                    if p.machine_id == id && m.changed(p) {
+                    if p.machine_id == id && m.changed(p, role) {
                         needs_review.insert(p.slot.clone());
                     }
                 }
@@ -469,6 +505,30 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].slot, "T12");
         assert!(rows[0].tool_type.is_none());
+    }
+    #[tokio::test]
+    async fn conflicting_mill_pockets_are_not_reported_as_known_slots() {
+        for pocket in [0, 7] {
+            let state = if pocket == 0 { "active" } else { "in_pocket" };
+            let mut telemetry = sample(
+                json!([
+                    {"tool_id":"1","state":state,"pocket":pocket},
+                    {"tool_id":"2","state":state,"pocket":pocket},
+                    {"tool_id":"3","state":"in_pocket","pocket":8}
+                ]),
+                3,
+                0,
+                true,
+            );
+            telemetry.machines[0].tools.as_mut().unwrap().table_kind = TableKind::Mill;
+            let dir = Directory::default();
+            dir.from_bridge(telemetry).await.unwrap();
+            let mill = dir.snapshot().await.machines.remove(0);
+            assert!(!mill.table_complete);
+            let tools = mill.tools.unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0].slot, "T3");
+        }
     }
     #[tokio::test]
     async fn origin_is_fixed_and_a_configured_collector_cannot_be_replaced() {

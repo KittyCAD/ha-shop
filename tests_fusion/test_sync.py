@@ -94,6 +94,16 @@ def test_machine_requires_current_number_cutter_and_holder() -> None:
         "paired": [drill, holder],
     }
     assert select(source, data) == [tool]
+    # A confirmed machine assembly is independent of uncounted spares.
+    drill["stock"]["needs_count"] = holder["stock"]["needs_count"] = True
+    assert select(source, data) == [tool]
+    assert (
+        select(
+            source,
+            {**data, "paired": [item("bit", machine="mill", verified=False), holder]},
+        )
+        == []
+    )
     for changed in [
         dict(status="unavailable"),
         dict(needs_review=["T4"]),

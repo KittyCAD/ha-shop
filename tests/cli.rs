@@ -313,6 +313,108 @@ esac
     let text = String::from_utf8_lossy(&denied.stderr);
     assert!(text.contains("--profile human") && !text.contains("secret"));
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn already_installed_from_ramp_needs_no_invented_count_or_tool_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = store(&dir).await;
+    shop.directory()
+        .from_bridge(
+            serde_json::from_value(json!({"machines":[
+                {"id":"mill","name":"Sample mill","available":false}
+            ]}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ctx = Context::new(shop).with_token(OP, Access::Operator).unwrap();
+    let server = api::start("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let url = format!("http://{}", server.local_addr());
+    let batch = scanned(&receipt(
+        "new",
+        "delivery",
+        json!([{"item_name":"Spot drill","quantity":5}]),
+    ));
+    let imported = apply_batch(&url, "receipt", &batch);
+    let id = imported["lines"][0]["item_id"].as_str().unwrap();
+    let before = invoke(&url, &["get", id], b"");
+    assert_eq!(before["stock"]["available"], 0);
+    assert_eq!(before["stock"]["pending"], 5);
+    let seen = [
+        "install",
+        id,
+        "--machine",
+        "mill",
+        "--already-installed",
+        "--revision",
+        "1",
+        "--key",
+        "seen",
+    ];
+    let pending = invoke(&url, &seen, b"");
+    assert_eq!(pending["stock"], before["stock"]);
+    assert_eq!(pending["mounts"], json!([]));
+    assert_eq!(pending["unslotted"], json!(["mill"]));
+    assert_eq!(
+        invoke(&url, &["tools", "mill"], b"")["paired"],
+        json!([pending])
+    );
+    assert_eq!(invoke(&url, &["summary"], b"")["mounted"], 1);
+    let located = invoke(
+        &url,
+        &["assign-slot", id, "--machine", "mill", "--slot", "t04"],
+        b"",
+    );
+    assert_eq!(located["stock"], before["stock"]);
+    assert_eq!(located["mounts"][0]["slot"], "T4");
+    assert_eq!(located["unslotted"], json!([]));
+    assert_eq!(invoke(&url, &seen, b""), pending);
+    assert_eq!(invoke(&url, &["get", id], b""), located);
+    assert_eq!(invoke(&url, &["summary"], b"")["mounted"], 1);
+    let broken = invoke(
+        &url,
+        &["broke", id, "--machine", "mill", "--slot", "4"],
+        b"",
+    );
+    assert_eq!(broken["stock"]["broken"], 1);
+    assert_eq!(broken["stock"]["available"], 0);
+    assert_eq!(broken["stock"]["needs_count"], true);
+    let counted = invoke(&url, &["count", id, "2"], b"");
+    let present = invoke(
+        &url,
+        &[
+            "install",
+            id,
+            "--machine",
+            "mill",
+            "--slot",
+            "T1",
+            "--already-installed",
+        ],
+        b"",
+    );
+    assert_eq!(present["stock"], counted["stock"]);
+    let next = invoke(
+        &url,
+        &["install", id, "--machine", "mill", "--slot", "T2"],
+        b"",
+    );
+    assert_eq!(next["stock"]["available"], 1);
+    let events = invoke(&url, &["history", id], b"");
+    assert_eq!(events["events"][1]["action"], "already_installed");
+    assert_eq!(events["events"][2]["action"], "slot_assigned");
+    assert_eq!(events["events"][5]["action"], "already_installed");
+    assert_eq!(events["events"][6]["action"], "installed");
+    assert_eq!(
+        invoke(
+            &url,
+            &["ramp", "preview"],
+            &serde_json::to_vec(&batch).unwrap()
+        )["lines"][0]["decision"],
+        "duplicate"
+    );
+    server.close().await.unwrap();
+}
+
 fn receipt(id: &str, charge: &str, line_items: Value) -> Vec<u8> {
     serde_json::to_vec(&json!({"data":[{"receipts":[{
         "receipt_uuid":id, "transaction_uuid":charge,

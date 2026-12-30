@@ -239,3 +239,81 @@ fn generated_contract_matches_the_shipped_spec() {
         3
     );
 }
+
+#[tokio::test]
+async fn the_report_seen_during_pairing_must_still_be_current() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("pairing.db")).await.unwrap();
+    let context = Context::new(store.clone());
+    let token = "fixture-only-inventory-operator-credential";
+    let server = api::start(
+        "127.0.0.1:0".parse().unwrap(),
+        context.with_token(token, Access::Operator).unwrap(),
+    )
+    .unwrap();
+    let client = Client::new();
+    let inventory = format!("http://{}/v1/inventory", server.local_addr());
+    let added=client.post(&inventory).bearer_auth(token).header("idempotency-key","add")
+        .json(&json!({"id":"bit","product":{"id":"bit","name":"Spot drill","kind":"spot_drill"},"quantity":1}))
+        .send().await.unwrap();
+    assert_eq!(added.status(), 200);
+    let report = |kind: &str, pocket: i32, available: bool| {
+        serde_json::from_value(json!({"machines":[
+        {"id":"mill","name":"Mill","available":available,"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+            "tools":[{"tool_id":"4","state":if pocket==0 {"active"} else {"in_pocket"},"pocket":pocket,"tool_type":kind}]}}
+    ]})).unwrap()
+    };
+    let source = store.directory();
+    source
+        .from_bridge(report("Spot drill", 3, true))
+        .await
+        .unwrap();
+    let change = |action: &str| {
+        client
+            .post(format!("{inventory}/bit/events"))
+            .bearer_auth(token)
+            .header("idempotency-key", "pair")
+            .header("if-match", "\"1\"")
+            .json(
+                &json!({"change":{"action":action,"mount":{"machine_id":"mill","slot":"T4"}},
+            "expected_tool":{"tool_type":"Spot drill"}}),
+            )
+    };
+    for next in [report("Tap", 3, true), report("Spot drill", 3, false)] {
+        source.from_bridge(next).await.unwrap();
+        for mode in ["install", "already_installed"] {
+            assert_eq!(change(mode).send().await.unwrap().status(), 409);
+        }
+    }
+    assert_eq!(store.summary().await.unwrap().mounted, 0);
+    source
+        .from_bridge(report("Spot drill", 0, true))
+        .await
+        .unwrap();
+    let success = change("already_installed").send().await.unwrap();
+    assert_eq!(success.status(), 200);
+    let saved = success.json::<Value>().await.unwrap();
+    assert_eq!(saved["stock"]["available"], 1);
+    assert_eq!(saved["mounts"][0]["paired_type"], "Spot drill");
+    source.from_bridge(report("Tap", 3, true)).await.unwrap();
+    assert_eq!(
+        change("already_installed")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        saved
+    );
+    assert_eq!(change("install").send().await.unwrap().status(), 409);
+    assert!(
+        store
+            .tools("mill")
+            .await
+            .unwrap()
+            .needs_review
+            .contains("T4")
+    );
+    server.close().await.unwrap();
+}

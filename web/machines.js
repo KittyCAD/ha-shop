@@ -92,7 +92,7 @@ export function renderMachines(section, fleet, items, route, nav, canPair) {
         "machine-" + machine.id,
       );
       const copy = element("span", "kit-row-copy");
-      const { slots, fixture } = slotsFor(machine, items);
+      const { slots, fixture, pending } = slotsFor(machine, items);
       const paired =
         slots.filter((s) => s.holder || s.cutter).length + fixture.length;
       const reported = machine.tools
@@ -107,6 +107,7 @@ export function renderMachines(section, fleet, items, route, nav, canPair) {
             machine.model,
             reported,
             paired ? paired + " paired" : "",
+            pending.length ? pending.length + " awaiting position" : "",
             slots.some((s) => s.review) ? "Check pairings" : "",
           ]
             .filter(Boolean)
@@ -137,7 +138,7 @@ export function renderMachines(section, fleet, items, route, nav, canPair) {
       );
       return;
     }
-    const { slots, fixture } = slotsFor(machine, items);
+    const { slots, fixture, pending } = slotsFor(machine, items);
     const title = element("div", "page-heading");
     title.append(
       element("h1", "", machine.name),
@@ -154,24 +155,59 @@ export function renderMachines(section, fleet, items, route, nav, canPair) {
           "muted",
           (current && !machine.available ? "Machine offline. " : "") +
             "Tool table unavailable. " +
-            (slots.length
+            (slots.length || pending.length || fixture.length
               ? "Showing confirmed pairings."
               : "No confirmed pairings."),
         ),
       );
-      if (current && canPair) {
-        const manual = link(
-          nav,
-          route.split("/").slice(0, 3).join("/") + "/pair",
-          "placement",
-          "manual-pair",
-        );
-        manual.textContent = "Pair inventory";
-        section.append(manual);
-      }
     } else if (!machine.tools.length) {
       section.append(
         element("p", "muted", "Haas reports all tool numbers as unassigned."),
+      );
+    } else if (!machine.table_complete) {
+      section.append(
+        element("p", "muted", "Haas is reporting a partial tool table."),
+      );
+    }
+    if (current && canPair) {
+      const pair = link(
+        nav,
+        "/machines/" + machine.id + "/pair",
+        "placement",
+        "manual-pair",
+      );
+      pair.textContent = "Pair inventory";
+      section.append(pair);
+    }
+    if (pending.length) {
+      const list = element("div", "kit-ledger");
+      for (const item of pending) {
+        const assign = current && canPair;
+        const row = link(
+          nav,
+          assign
+            ? "/machines/" + machine.id + "/assign/" + item.id
+            : "/item/" + item.id,
+          "kit-ledger-row kit-record-row",
+          "pending-" + item.id,
+        );
+        const copy = element("span", "kit-row-copy");
+        copy.append(element("strong", "", item.product.name));
+        const meta = [
+          item.product.part_number,
+          item.stock.details.serial,
+        ].filter(Boolean);
+        if (meta.length)
+          copy.append(element("span", "equipment-card-meta", meta.join(" · ")));
+        row.append(
+          copy,
+          element("span", "kit-row-status", assign ? "Add position" : "View"),
+        );
+        list.append(row);
+      }
+      section.append(
+        element("h2", "kit-group-heading", "Position pending"),
+        list,
       );
     }
     if (slots.length) {

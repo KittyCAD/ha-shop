@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Record a piece already on a machine without subtracting a spare. Start
+  from the tool or machine, and add a missing tool number later.
+- Keep uncounted bins separate from confirmed machine assemblies in Fusion.
+- Reject stale tool selections, ignore conflicting mill pockets and keep the
+  holder reusable when the cutter type changes.
+
 ## 0.2.0
 
 - Remember Ramp sources and alternate scans across restarts. Check for new

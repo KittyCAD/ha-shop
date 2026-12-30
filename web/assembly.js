@@ -32,14 +32,32 @@ export function role(kind) {
   return null;
 }
 
+// A piece can be accounted for before its tool number is known. Keep
+// numbered positions first so a slot's index still identifies the same piece.
+export function positions(item) {
+  return [
+    ...item.mounts,
+    ...(item.unslotted ?? []).map((machine_id) => ({ machine_id, slot: null })),
+  ];
+}
+
+export function canObserve(item) {
+  const s = item.stock;
+  return (
+    !s.details.serial || (!s.available && !s.broken && !positions(item).length)
+  );
+}
+
 // Telemetry has no authority over physical inventory. Union the two sources
 // by tool number, keeping manual placements visible through outages.
 export function slotsFor(machine, items) {
   const slots = new Map();
   const fixture = [];
+  const pending = [];
   for (const tool of machine.tools ?? [])
     slots.set(tool.slot, { slot: tool.slot, report: tool });
   for (const item of items) {
+    if (item.unslotted?.includes(machine.id)) pending.push(item);
     for (const placement of item.mounts) {
       if (placement.machine_id !== machine.id) continue;
       const key = role(item.product.kind);
@@ -53,7 +71,7 @@ export function slotsFor(machine, items) {
       const now = slot.report?.tool_type;
       if (
         (!slot.report && machine.table_complete) ||
-        (before && now && before !== now)
+        (key === "cutter" && before && now && before !== now)
       ) {
         slot.review = true;
         if (before && now) slot.was = before;
@@ -66,6 +84,7 @@ export function slotsFor(machine, items) {
       a.slot.localeCompare(b.slot, undefined, { numeric: true }),
     ),
     fixture,
+    pending,
   };
 }
 

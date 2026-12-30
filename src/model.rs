@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +127,38 @@ pub struct Mount {
     pub slot: String,
 }
 
+/// A piece physically seen in an enrolled machine. A missing slot refers to
+/// its one pending placement, never a wildcard or a spare.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Location {
+    pub machine_id: String,
+    pub slot: Option<String>,
+}
+impl Location {
+    fn numbered(&self) -> Result<Option<Mount>, Error> {
+        identifier(&self.machine_id)?;
+        self.slot
+            .as_ref()
+            .map(|slot| {
+                Mount {
+                    machine_id: self.machine_id.clone(),
+                    slot: slot.clone(),
+                }
+                .normalized()
+            })
+            .transpose()
+    }
+}
+impl From<Mount> for Location {
+    fn from(mount: Mount) -> Self {
+        Self {
+            machine_id: mount.machine_id,
+            slot: Some(mount.slot),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Placement {
     #[serde(flatten)]
@@ -146,6 +180,9 @@ pub struct Item {
     pub product: Product,
     pub stock: Stock,
     pub mounts: Vec<Placement>,
+    /// Confirmed in these machines, with no known position yet. One per machine.
+    #[serde(default)]
+    pub unslotted: BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -159,15 +196,24 @@ pub enum Action {
         quantity: u32,
     },
     Break {
-        mount: Option<Mount>,
+        mount: Option<Location>,
     },
     Repair,
     Discard,
+    /// Move one counted spare to this position.
     Install {
         mount: Mount,
     },
-    Remove {
+    /// Record one piece already on a machine. Does not change bin counts.
+    AlreadyInstalled {
+        mount: Location,
+    },
+    /// Locate an existing machine-only observation. Does not add a second piece.
+    AssignSlot {
         mount: Mount,
+    },
+    Remove {
+        mount: Location,
     },
     Move {
         location: String,
@@ -189,6 +235,17 @@ pub enum Action {
 pub struct RecordEvent {
     pub change: Action,
     pub note: Option<String>,
+    /// When pairing from a live table, require the same reported number and type.
+    /// Pocket and spindle moves are immaterial. Omit for a physical observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_tool: Option<ExpectedTool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExpectedTool {
+    /// Null if the selected live row had no type.
+    pub tool_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -377,6 +434,10 @@ impl Mount {
 }
 
 impl Item {
+    pub fn mounted(&self) -> usize {
+        self.mounts.len() + self.unslotted.len()
+    }
+
     pub fn validate(&self) -> Result<(), Error> {
         identifier(&self.id)?;
         self.product.validate()?;
@@ -387,7 +448,7 @@ impl Item {
         if let Some(serial) = &stock.details.serial {
             text(serial, 128)?;
         }
-        let total = u64::from(stock.available) + u64::from(stock.broken) + self.mounts.len() as u64;
+        let total = u64::from(stock.available) + u64::from(stock.broken) + self.mounted() as u64;
         if total > 1 && stock.details.serial.is_some() {
             return Err(Invalid("serialized units are tracked one at a time"));
         }
@@ -427,24 +488,40 @@ impl Item {
                         m.machine_id.to_lowercase().contains(&q)
                             || m.slot.to_lowercase().contains(&q)
                     })
+                    || self
+                        .unslotted
+                        .iter()
+                        .any(|id| id.to_lowercase().contains(&q))
             })
     }
-    /// Apply to a private copy inside a write transaction. Undo needs the ledger.
-    pub fn apply(&mut self, action: &Action) -> Result<&'static str, Error> {
-        if self.stock.retired && !matches!(action, Action::Restore | Action::Undo { .. }) {
-            return Err(Conflict("restore the retired item first"));
-        }
-        let s = &mut self.stock;
-        let mut remove = |mount: &Mount| -> Result<(), Error> {
-            let mount = mount.normalized()?;
+    fn unpair(&mut self, location: &Location) -> Result<(), Error> {
+        if let Some(mount) = location.numbered()? {
             let index = self
                 .mounts
                 .iter()
                 .position(|m| m.position == mount)
                 .ok_or(Conflict("item is not mounted there"))?;
             self.mounts.remove(index);
-            Ok(())
-        };
+        } else if !self.unslotted.remove(&location.machine_id) {
+            return Err(Conflict("no pending placement on this machine"));
+        }
+        Ok(())
+    }
+
+    fn pair(&mut self, position: Mount) {
+        self.mounts.push(Placement {
+            position,
+            paired_type: None,
+        });
+        self.mounts.sort_by(|a, b| a.position.cmp(&b.position));
+    }
+
+    /// Apply to a private copy inside a write transaction. Undo needs the ledger.
+    pub fn apply(&mut self, action: &Action) -> Result<&'static str, Error> {
+        if self.stock.retired && !matches!(action, Action::Restore | Action::Undo { .. }) {
+            return Err(Conflict("restore the retired item first"));
+        }
+        let s = &mut self.stock;
         Ok(match action {
             Action::Receive { quantity } => {
                 add(&mut s.available, *quantity)?;
@@ -461,11 +538,11 @@ impl Item {
             }
             Action::Break { mount } => {
                 if let Some(m) = mount {
-                    remove(m)?;
+                    self.unpair(m)?;
                 } else {
                     take(&mut s.available)?;
                 }
-                add(&mut s.broken, 1)?;
+                add(&mut self.stock.broken, 1)?;
                 "broken"
             }
             Action::Repair => {
@@ -480,16 +557,31 @@ impl Item {
             Action::Install { mount } => {
                 self.product.kind.role()?;
                 take(&mut s.available)?;
-                self.mounts.push(Placement {
-                    position: mount.normalized()?,
-                    paired_type: None,
-                });
-                self.mounts.sort_by(|a, b| a.position.cmp(&b.position));
+                self.pair(mount.normalized()?);
                 "installed"
             }
+            Action::AlreadyInstalled { mount } => {
+                self.product.kind.role()?;
+                if self.unslotted.contains(&mount.machine_id) {
+                    return Err(Conflict("assign the pending placement first"));
+                }
+                if let Some(position) = mount.numbered()? {
+                    self.pair(position);
+                } else {
+                    self.unslotted.insert(mount.machine_id.clone());
+                }
+                "already_installed"
+            }
+            Action::AssignSlot { mount } => {
+                if !self.unslotted.remove(&mount.machine_id) {
+                    return Err(Conflict("no pending placement on this machine"));
+                }
+                self.pair(mount.normalized()?);
+                "slot_assigned"
+            }
             Action::Remove { mount } => {
-                remove(mount)?;
-                add(&mut s.available, 1)?;
+                self.unpair(mount)?;
+                add(&mut self.stock.available, 1)?;
                 "removed"
             }
             Action::Move { location } => {
@@ -508,7 +600,7 @@ impl Item {
                 s.reorder_requested = false;
                 "reorder_resolved"
             }
-            Action::Retire if self.mounts.is_empty() => {
+            Action::Retire if self.mounts.is_empty() && self.unslotted.is_empty() => {
                 s.retired = true;
                 "retired"
             }

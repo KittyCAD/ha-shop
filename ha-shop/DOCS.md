@@ -70,11 +70,22 @@ there. For a same-pod deployment, configure `SHOP_HAAS_URL=http://127.0.0.1:8080
 on Shop. A standalone server can also point to a dedicated HTTPS collector and
 use `SHOP_HAAS_TOKEN_FILE`. Only one source is used at a time.
 
-In **Machines**, choose a reported tool number and select **Pair inventory**.
-Search for an available holder or cutter and confirm the physical pairing.
-When the machine cannot report a table, verify the number at the machine.
-For a vise, plate or other fixture, open the item, choose **Pair to machine**
-and enter its table position. Live reports never alter counts.
+In **Machines**, select the machine and a reported tool number. An empty
+slot opens the inventory picker directly. On a partial assembly select **Pair
+inventory**. Choose a cutter or a holder. Confirm **Already installed** if
+you found it in place, or **Use 1 spare** if taking a piece from stock.
+A tool number stays with a tool even as its pocket changes.
+
+You can start from an item, including an uncounted Ramp purchase: select
+**Pair to machine**, choose a machine and optionally select a tool number
+(or table position for workholding). No live table? Leave the number blank
+unless you can read it at the machine. **Already installed** records a
+confirmed placement without inventing a slot. One piece per bin per machine
+can await a position at a time. Select **Add position** when known.
+
+**Undo last change** corrects a mistaken pairing without adding a spare.
+**Remove** physically returns a usable piece to the bin. Live reports never
+alter counts or write to the controller.
 
 ## Report a broken piece
 

@@ -31,6 +31,8 @@ to a CAM document.
 
    **Machine** requires a current, complete table, no flagged mismatches,
    and both a confirmed verified cutter and holder at the exact tool number.
+   A pending bin count does not invalidate a physically confirmed pair.
+   A machine-only observation is never a Fusion tool number.
    Check `ha-shop --transport home-assistant --json tools mill-1` first.
    The approved export must use the same tool number. A pocket move doesn't
    change the pairing. This mode stops rather than treating an outage as empty.

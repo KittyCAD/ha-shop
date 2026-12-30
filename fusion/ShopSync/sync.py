@@ -158,14 +158,13 @@ def select(source: Source, data: dict) -> list[Binding]:
         kind = product["kind"]
         if (
             stock["retired"]
-            or stock["needs_count"]
             or product["geometry"]["verified"] is not True
             or kind not in CUTTERS | HOLDERS
         ):
             continue
         identity = identifier(product["id"])
         if not machine:
-            if kind in CUTTERS and stock["available"] > 0:
+            if kind in CUTTERS and not stock["needs_count"] and stock["available"] > 0:
                 free.add(identity)
             continue
         by_slot = holders if kind in HOLDERS else cutters
