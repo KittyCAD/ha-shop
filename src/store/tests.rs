@@ -84,7 +84,7 @@ fn line(index: u32) -> RampLine {
 async fn break_in_spindle_preserves_holder_and_spares_even_when_another_machine_is_down() {
     let (_dir, store) = setup().await;
     store.directory().from_bridge(serde_json::from_value(serde_json::json!({"machines":[
-        {"id":"mill","name":"Mill","available":true,"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,"tools":[{"tool_id":"7","pocket":0,"state":"active","tool_type":"drill"}]}},
+        {"id":"mill","name":"Mill","available":true,"last_seen":crate::support::last_seen(),"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,"tools":[{"tool_id":"7","pocket":0,"state":"active","tool_type":"drill"}]}},
         {"id":"lathe","name":"Lathe","available":false}
     ]})).unwrap()).await.unwrap();
     let drill = create(&store, "drill", Kind::Drill, 3).await;
@@ -529,7 +529,7 @@ async fn changing_tools_flags_pairs_without_moving_stock_and_deleted_machines_do
  {
     let (_dir, store) = setup().await;
     let report = |n: u32, pocket: i32, kind: &str| {
-        serde_json::from_value(serde_json::json!({"machines":[{"id":"mill","name":"Example","available":true,"tools":{
+        serde_json::from_value(serde_json::json!({"machines":[{"id":"mill","name":"Example","available":true,"last_seen":crate::support::last_seen(),"tools":{
             "table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
             "tools":[{"tool_id":n.to_string(),"pocket":pocket,"state":if pocket==0{"active"}else{"in_pocket"},"tool_type":kind}]
         }}]})).unwrap()
@@ -630,7 +630,7 @@ async fn a_holder_does_not_inherit_the_last_cutters_type() {
     let (_dir, store) = setup().await;
     let report = |kind: &str| {
         serde_json::from_value(serde_json::json!({"machines":[
-        {"id":"mill","name":"Mill","available":true,"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+        {"id":"mill","name":"Mill","available":true,"last_seen":crate::support::last_seen(),"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
             "tools":[{"tool_id":"4","state":"active","pocket":0,"tool_type":kind}]}}
     ]})).unwrap()
     };
@@ -848,7 +848,7 @@ async fn a_new_live_type_must_be_checked_against_an_offline_pairing() {
     let (_dir, store) = setup().await;
     let source = store.directory();
     let report = |kind: &str, online: bool| {
-        serde_json::from_value(serde_json::json!({"machines":[{"id":"mill","name":"Example","available":online,"tools":{
+        serde_json::from_value(serde_json::json!({"machines":[{"id":"mill","name":"Example","available":online,"last_seen":crate::support::last_seen(),"tools":{
             "table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
             "tools":[{"tool_id":"7","pocket":3,"state":"in_pocket","tool_type":kind}]
         }}]})).unwrap()

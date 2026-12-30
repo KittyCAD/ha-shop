@@ -6,7 +6,7 @@
   "description": {
     "": "Sync confirmed Home Assistant Shop inventory to a dedicated local CAM library."
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "runOnStartup": false,
   "supportedOS": "windows|mac",
   "editEnabled": true

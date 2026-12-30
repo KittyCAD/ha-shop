@@ -21,7 +21,7 @@ use crate::{
     haas::{Fleet, MachineTools, Telemetry},
     model::{Changes, CreateItem, Filter, Item, Product, RecordEvent, Snapshot, Summary},
     ramp::{Apply, Checked, Preview, RampBatch, SourceChecks},
-    store::{Store, Write},
+    store::{EventRevision, Store, Write},
 };
 
 #[derive(Clone)]
@@ -257,15 +257,21 @@ async fn record(
     path: Path<Id>,
     body: TypedBody<RecordEvent>,
 ) -> Result<Reply<Item>, HttpError> {
+    let auth = writer(&req)?;
+    let expected = revision(&req)?;
+    // This private marker is set only by the native HA action. The public
+    // HA proxy does not forward it, and native clients cannot opt in.
+    let guard = match header(&req, "x-shop-revision-source") {
+        None => EventRevision::Explicit(expected),
+        Some("bridge") if authenticate(&req)? == Access::Bridge => {
+            EventRevision::BridgeLookup(expected)
+        }
+        Some(_) => return Err(Error::Invalid("unexpected revision source").into()),
+    };
     Ok(item_reply(
         req.context()
             .store
-            .record(
-                writer(&req)?,
-                &path.into_inner().id,
-                revision(&req)?,
-                &body.into_inner(),
-            )
+            .record(auth, &path.into_inner().id, guard, &body.into_inner())
             .await?,
     ))
 }

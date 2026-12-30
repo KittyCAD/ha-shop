@@ -1,3 +1,5 @@
+mod support;
+
 use ha_shop::{
     api::{self, Access, Context},
     store::Store,
@@ -18,7 +20,10 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
     assert!(api::start(local, Context::new(store.clone())).is_err());
     let bridge = "ha-bridge-credential-integration-test";
     let reader = "read-only-credential-integration-test";
+    let operator = "operator-credential-integration-test";
     let context = Context::new(store)
+        .with_token(operator, Access::Operator)
+        .unwrap()
         .with_token(bridge, Access::Bridge)
         .unwrap()
         .with_token(reader, Access::Reader)
@@ -191,6 +196,54 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
         .unwrap();
     assert!(invalid.status().is_client_error());
     let mutating = || post().json(&json!({"change":{"action":"break"}}));
+    // Even the bridge has to supply a real, current precondition for a
+    // first write. Its lookup marker is not a general-purpose wildcard.
+    let lookup = "x-shop-revision-source";
+    assert_eq!(
+        mutating()
+            .header(lookup, "bridge")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(
+        mutating()
+            .header(lookup, "bridge")
+            .header("if-match", "\"2\"")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        post()
+            .header(lookup, "bridge")
+            .header("if-match", "\"1\"")
+            .json(&json!({"change":{"action":"discard"}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .post(&events)
+            .bearer_auth(operator)
+            .header("x-shop-actor", "ha:op")
+            .header("idempotency-key", "forged")
+            .header(lookup, "bridge")
+            .header("if-match", "\"1\"")
+            .json(&json!({"change":{"action":"break"}}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
     assert_eq!(
         mutating().send().await.unwrap().status(),
         StatusCode::PRECONDITION_REQUIRED
@@ -281,7 +334,7 @@ async fn the_report_seen_during_pairing_must_still_be_current() {
     assert_eq!(added.status(), 200);
     let report = |kind: &str, pocket: i32, available: bool| {
         serde_json::from_value(json!({"machines":[
-        {"id":"mill","name":"Mill","available":available,"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+        {"id":"mill","name":"Mill","available":available,"last_seen":support::last_seen(),"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
             "tools":[{"tool_id":"4","state":if pocket==0 {"active"} else {"in_pocket"},"pocket":pocket,"tool_type":kind}]}}
     ]})).unwrap()
     };

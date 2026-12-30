@@ -585,17 +585,26 @@ class ShopPanel extends HTMLElement {
 
   // A refresh can finish just after the operator opens a dialog. Invalidate
   // stale machine choices, not another machine's pairing or an unrelated edit.
-  #refreshRoute(previous, force = false) {
+  #refreshRoute(previous, { force = false, items = this.#items } = {}) {
     if (force || !this.#get("dialog").open) return this.#showRoute();
     const edit = this.#get("edit");
     if (edit && !edit.hasAttribute("data-pairing")) return;
     const id = edit?.dataset.pairing;
-    const relevant = (fleet) =>
-      id ? fleet.machines.find((m) => m.id === id) : fleet.machines;
+    // The holder can change without any change to the controller's T number.
+    const relevant = (fleet, inventory) => [
+      id ? fleet.machines.find((m) => m.id === id) : fleet.machines,
+      inventory
+        .filter(
+          (item) =>
+            item.id === edit?.dataset.part ||
+            positions(item).some((p) => !id || p.machine_id === id),
+        )
+        .map((item) => [item.id, item.revision]),
+    ];
     if (
       previous.status !== this.#fleet.status ||
-      JSON.stringify(relevant(previous)) !==
-        JSON.stringify(relevant(this.#fleet))
+      JSON.stringify(relevant(previous, items)) !==
+        JSON.stringify(relevant(this.#fleet, this.#items))
     )
       this.#showRoute();
   }
@@ -622,6 +631,7 @@ class ShopPanel extends HTMLElement {
       const first = !this.#auth;
       const accessChanged = info.access !== this.#role;
       const previous = this.#fleet;
+      const items = this.#items;
       const changed =
         snapshot.cursor !== this.cursor ||
         first ||
@@ -650,7 +660,7 @@ class ShopPanel extends HTMLElement {
       );
       if (changed) {
         this.#render();
-        this.#refreshRoute(previous, first || accessChanged);
+        this.#refreshRoute(previous, { force: first || accessChanged, items });
       }
       if (announce && !first)
         setNotice(this.#get("notice"), "Inventory refreshed.");
@@ -1288,6 +1298,7 @@ class ShopPanel extends HTMLElement {
     submit.setAttribute("aria-describedby", effect.id);
     useSpare.setAttribute("aria-describedby", effect.id);
     const show = () => {
+      form.dataset.part = part?.id ?? "";
       preview.replaceChildren();
       preview.hidden = true;
       effect.hidden = true;
@@ -1753,6 +1764,8 @@ class ShopPanel extends HTMLElement {
     footer.append(error, actions);
     footer.hidden = false;
     body.append(form);
+    const stillEditing = () =>
+      this.#get("edit") === form && this.#get("dialog").open;
     let intent = null;
     form.onsubmit = async (event) => {
       event.preventDefault();
@@ -1796,8 +1809,7 @@ class ShopPanel extends HTMLElement {
           error.append(
             button("Refresh", async () => {
               await this.#refresh(false);
-              if (this.#get("edit") === form && this.#get("dialog").open)
-                this.#showRoute();
+              if (stillEditing()) this.#showRoute();
             }),
           );
         }
@@ -1813,17 +1825,22 @@ class ShopPanel extends HTMLElement {
       if (!saved || !this.isConnected || generation !== this.#generation)
         return;
       // The committed response is authoritative even if the next refresh fails.
-      this.#items = this.#items.filter((i) => i.id !== saved.id).concat(saved);
+      const items = this.#items;
+      this.#items = items.filter((i) => i.id !== saved.id).concat(saved);
       this.#render();
-      if (
-        this.#route.startsWith("/item/") &&
-        this.#returnTo.startsWith("/machines/")
-      ) {
-        // An undo or break may have just emptied the source slot. Return to
-        // the machine, not a new picker obscuring the successful change.
-        this.#returnTo = this.#returnTo.split("/").slice(0, 3).join("/");
+      // Phone Back can navigate away from a disabled sheet during the save.
+      if (stillEditing()) {
+        if (
+          this.#route.startsWith("/item/") &&
+          this.#returnTo.startsWith("/machines/")
+        ) {
+          // A break can empty a slot. Return to the machine, not a new picker.
+          this.#returnTo = this.#returnTo.split("/").slice(0, 3).join("/");
+        }
+        this.#dismiss();
+      } else {
+        this.#refreshRoute(this.#fleet, { items });
       }
-      if (this.#route !== "/") this.#dismiss();
       setNotice(
         this.#get("notice"),
         saved.product.name + " · " + request.notice,

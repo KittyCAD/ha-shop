@@ -70,6 +70,11 @@ there. For a same-pod deployment, configure `SHOP_HAAS_URL=http://127.0.0.1:8080
 on Shop. A standalone server can also point to a dedicated HTTPS collector and
 use `SHOP_HAAS_TOKEN_FILE`. Only one source is used at a time.
 
+When upgrading to 0.3.1, update the companion and service together. Earlier
+companions do not relay the controller timestamp. Missing reports and reports
+older than 75 seconds leave the machine listed but hide its live tool table.
+Saved placements are still available.
+
 In **Machines**, select the machine and a reported tool number. An empty
 slot opens the inventory picker directly. On a partial assembly select **Pair
 inventory**. Choose a cutter or a holder. Confirm **Already installed** if

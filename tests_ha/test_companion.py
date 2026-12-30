@@ -5,14 +5,21 @@ import hashlib
 import json
 import os
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
 from homeassistant.auth.const import GROUP_ID_READ_ONLY, GROUP_ID_USER
 from homeassistant.auth.providers import AuthProvider
 from homeassistant.components import frontend
-from homeassistant.config_entries import SOURCE_HASSIO, SOURCE_USER, ConfigFlowResult
+from homeassistant.config_entries import (
+    SOURCE_HASSIO,
+    SOURCE_USER,
+    ConfigEntryState,
+    ConfigFlowResult,
+)
 from homeassistant.core import Context, HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import ServiceValidationError
@@ -148,10 +155,28 @@ async def test_panel_operator_permissions_etag_and_private_history(
     ).status == 428
     for _ in range(2):
         response = await auth.post(
-            route, json=change, headers={"Idempotency-Key": "change", "If-Match": '"1"'}
+            route,
+            json=change,
+            headers={
+                "Idempotency-Key": "change",
+                "If-Match": '"1"',
+                "X-Shop-Revision-Source": "bridge",
+            },
         )
         assert response.status == 200
         assert response.headers["ETag"] == '"2"'
+    # A proxy caller cannot label its own revision as a bridge lookup.
+    assert (
+        await auth.post(
+            route,
+            json=change,
+            headers={
+                "Idempotency-Key": "change",
+                "If-Match": '"2"',
+                "X-Shop-Revision-Source": "bridge",
+            },
+        )
+    ).status == 409
     assert (
         await auth.post(
             route, json=change, headers={"Idempotency-Key": "stale", "If-Match": '"1"'}
@@ -314,22 +339,16 @@ def test_invalid_summary_cannot_be_interpreted_as_zero(invalid: object) -> None:
         Summary.parse(data)
 
 
-async def test_read_only_haas_feed_and_broken_slot(
-    hass: HomeAssistant,
-    entry: ShopEntry,
-    hass_client: ClientSessionGenerator,
-    local_auth: AuthProvider,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from types import SimpleNamespace
-
-    from homeassistant.config_entries import ConfigEntryState
-
+@pytest.fixture
+def haas_source(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> SimpleNamespace:
     machine = SimpleNamespace(
         id="mill",
         name="Sample mill",
         model="VMC",
         available=True,
+        last_seen=datetime.now(UTC),
         serial_number="do-not-relay",
         events=["do-not-relay"],
         tools={
@@ -360,6 +379,16 @@ async def test_read_only_haas_feed_and_broken_slot(
         return list(original(domain))
 
     monkeypatch.setattr(hass.config_entries, "async_entries", entries)
+    return runtime
+
+
+async def test_read_only_haas_feed_and_broken_slot(
+    hass: HomeAssistant,
+    entry: ShopEntry,
+    hass_client: ClientSessionGenerator,
+    local_auth: AuthProvider,
+    haas_source: SimpleNamespace,
+) -> None:
     await entry.runtime_data.async_refresh()
     user, token = await identity(hass, GROUP_ID_USER)
     client = await hass_client(token)
@@ -421,7 +450,7 @@ async def test_read_only_haas_feed_and_broken_slot(
     )
     assert extra.status == 200
     await hass.async_block_till_done()
-    runtime.last_update_success = False
+    haas_source.last_update_success = False
     await entry.runtime_data.async_refresh()
     fleet = await (await client.get(f"{PREFIX}/machines")).json()
     assert fleet["status"] == "unavailable" and fleet["machines"][0]["tools"] is None
@@ -480,3 +509,75 @@ async def test_script_can_break_different_pieces_in_one_ha_context(
         saved = await (await client.get(f"{PREFIX}/inventory/{item}")).json()
         assert saved["stock"]["broken"] == 1
         assert saved["stock"]["available"] == 1
+
+
+@pytest.mark.parametrize("revision", [None, 1])
+async def test_service_replay_after_a_later_edit(
+    hass: HomeAssistant,
+    entry: ShopEntry,
+    hass_client: ClientSessionGenerator,
+    local_auth: AuthProvider,
+    revision: int | None,
+) -> None:
+    user, token = await identity(hass, GROUP_ID_USER)
+    client = await hass_client(token)
+    response = await client.post(
+        f"{PREFIX}/inventory", json=DRILL, headers={"Idempotency-Key": "seed"}
+    )
+    assert response.status == 200
+    ctx = Context(user_id=user.id)
+
+    async def report(**changes: object) -> None:
+        data: dict[str, object] = {"item_id": "bit", "note": "Tip"}
+        if revision is not None:
+            data["revision"] = revision
+        await hass.services.async_call(
+            DOMAIN,
+            "report_broken",
+            {**data, **changes},
+            blocking=True,
+            context=Context(user_id=user.id, id=ctx.id),
+        )
+
+    await report()
+    reply = await client.post(
+        f"{PREFIX}/inventory/bit/events",
+        json={"change": {"action": "receive", "quantity": 2}},
+        headers={"Idempotency-Key": "delivery", "If-Match": '"2"'},
+    )
+    assert reply.status == 200
+    await report()
+    with pytest.raises(ServiceValidationError):
+        await report(note="Different request")
+    with pytest.raises(ServiceValidationError):
+        await report(revision=3)
+    saved = await (await client.get(f"{PREFIX}/inventory/bit")).json()
+    assert saved["revision"] == 3
+    assert saved["stock"]["broken"] == 1 and saved["stock"]["available"] == 3
+
+
+async def test_old_haas_observation_does_not_become_live_on_refresh(
+    hass: HomeAssistant,
+    entry: ShopEntry,
+    hass_client: ClientSessionGenerator,
+    local_auth: AuthProvider,
+    haas_source: SimpleNamespace,
+) -> None:
+    _, token = await identity(hass, GROUP_ID_USER)
+    client = await hass_client(token)
+    now = datetime.now(UTC)
+    for seen, fresh in [
+        (now - timedelta(minutes=4), False),
+        (None, False),
+        (now, True),
+    ]:
+        haas_source.data.machines["mill"].last_seen = seen
+        await entry.runtime_data.async_refresh()
+        fleet = await (await client.get(f"{PREFIX}/machines")).json()
+        assert fleet["status"] == "current"
+        [report] = fleet["machines"]
+        assert report["id"] == "mill"
+        assert "last_seen" not in report
+        assert report["available"] is fresh
+        assert report["table_complete"] is fresh
+        assert (report["tools"] is not None) is fresh

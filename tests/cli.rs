@@ -1,3 +1,5 @@
+mod support;
+
 use ha_shop::{
     api::{self, Access, Context},
     store::Store,
@@ -65,7 +67,7 @@ async fn enroll_place_break_replay_and_undo() {
     let dir = tempfile::tempdir().unwrap();
     let shop = store(&dir).await;
     shop.directory().from_bridge(serde_json::from_value(json!({"machines":[
-        {"id":"mill","name":"Sample mill","available":true,"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,"tools":[{"tool_id":"02","pocket":5,"state":"in_pocket"}]}}
+        {"id":"mill","name":"Sample mill","available":true,"last_seen":support::last_seen(),"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,"tools":[{"tool_id":"02","pocket":5,"state":"in_pocket"}]}}
     ]})).unwrap()).await.unwrap();
     let ctx = Context::new(shop)
         .with_token(OP, Access::Operator)
@@ -153,7 +155,7 @@ async fn table_fixture_is_not_a_paired_tool_number() {
     shop.directory()
         .from_bridge(
             serde_json::from_value(json!({"machines":[{
-                "id":"mill","name":"Mill","available":true,
+                "id":"mill","name":"Mill","available":true,"last_seen":support::last_seen(),
                 "tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
                          "tools":[{"tool_id":"4","pocket":0,"state":"active"}]}
             }]}))

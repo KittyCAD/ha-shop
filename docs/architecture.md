@@ -43,8 +43,11 @@ serials, details, offsets, alarms and events. A direct collector is polled every
 10 seconds. Otherwise the HA companion relays only the needed fields from the
 single loaded Haas Stats integration to a private bridge-only route. This path
 is not in the HA proxy or the public schema and is disabled with a direct source.
-Failed or expired observations never supply live slots. No controller credentials
-are needed in Shop for the native HA route.
+Both the directory refresh and each controller's `last_seen` must be at most
+75 seconds old for a live table. Polling a cached report does not renew it.
+An old, missing, invalid or future observation leaves that machine enrolled
+but offline, without expiring other machines. No controller credentials are
+needed in Shop for the native HA route.
 
 `GET /v1/machines/{id}/tools` returns reported slots, paired stock and
 `needs_review`. Tool numbers are canonical (`04`, `t04` and `T4` are `T4`).
@@ -90,6 +93,12 @@ also require control permission. Administrators can manage the integration.
 HA hashes the calling user ID to produce the audit actor. The backend trusts
 that header only from the bridge, never a native client. HA recorder receives
 only seven counts. Provider credentials stay with the scanner.
+
+The HA break action may look up an omitted revision. The service still checks
+that ETag before the first write. The bridge marks the lookup so that a retry
+of the same action in the same HA context can replay its original result even
+if a later read sees a new revision. A caller-supplied revision remains part
+of the request identity. The public proxy never forwards the lookup marker.
 
 The optional same-pod mode is explicit YAML opt-in. The service and companion
 share an ephemeral bridge credential file in a private memory mount, not a
