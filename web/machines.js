@@ -20,14 +20,18 @@ export function link(nav, route, cls, id) {
   return a;
 }
 
+// Reserve the same square whether the illustration is drawn now or on scroll.
+export function previewFrame(illustration) {
+  const frame = element("span", "kit-preview");
+  if (illustration) frame.append(illustration);
+  return frame;
+}
+
 // The same Equipment card for individual stock and complete assemblies.
 export function equipmentCard(nav, route, id, title, meta, preview) {
   const card = link(nav, route, "equipment-card", id);
-  if (preview) {
-    const frame = element("span", "kit-preview");
-    frame.append(preview);
-    card.append(frame);
-  } else card.classList.add("without-photo");
+  if (preview) card.append(preview);
+  else card.classList.add("without-photo");
   const copy = element("span", "equipment-card-copy");
   copy.append(element("span", "equipment-card-name", title));
   if (meta) copy.append(element("span", "equipment-card-meta", meta));
@@ -230,7 +234,7 @@ export function renderMachines(section, fleet, items, route, nav, canPair) {
           "slot-" + slot.slot,
           name,
           parts.join(" + ") || slot.report?.tool_type || "Not paired",
-          assembly(slot, true),
+          previewFrame(assembly(slot, true)),
         );
         card.dataset.slot = slot.slot;
         if (slot.report?.active)

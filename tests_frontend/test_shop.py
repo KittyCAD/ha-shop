@@ -610,7 +610,7 @@ async def test_pair_counted_item_without_spending_or_moving_its_spares(
 
 
 async def expect_touch_target(control: Locator) -> None:
-    await expect(control).to_be_in_viewport()
+    await expect(control).to_be_in_viewport(ratio=1)
     box = await control.bounding_box()
     assert box is not None and min(box["width"], box["height"]) >= 44
 
@@ -627,11 +627,42 @@ async def test_direct_machine_link_does_not_draw_the_hidden_gallery(page: Page) 
     await expect(page.locator('[data-item="bit"] .kit-preview svg')).to_be_visible()
 
 
-async def test_shop_floor_shorthand_in_both_searches(page: Page) -> None:
+async def test_shop_floor_shorthand_in_both_searches(page: Page, service: str) -> None:
+    # The cutter's measurement is in the product definition, not its name.
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as session:
+        for key, name, kind, part, geometry in [
+            ("gauge", "Z gauge", "measuring_tool", "EX-12", {}),
+            ("stub", "Stub cutter", "end_mill", "EX-120", {"diameter_mm": 6.35}),
+        ]:
+            item = {
+                "id": key,
+                "product": {
+                    "id": key,
+                    "kind": kind,
+                    "name": name,
+                    "manufacturer": "Example",
+                    "part_number": part,
+                    "geometry": geometry,
+                },
+                "quantity": 1,
+            }
+            async with session.post(
+                "/v1/inventory", json=item, headers={"Idempotency-Key": key}
+            ) as response:
+                assert response.status == 200, await response.text()
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(page.get_by_role("link", name="Z gauge")).to_be_visible()
     search = page.get_by_role("searchbox")
+    await search.fill("ex12")
+    await expect(page.locator("#rows [data-item]")).to_have_count(2)
+    await expect(page.locator("#rows [data-item]").first).to_contain_text("Z gauge")
     for value, name in [
         ("dr06", "Carbide drill"),
         ("3mm", "Spot drill"),
+        ("3.0 mm", "Spot drill"),
+        ("6.35mm", "Stub cutter"),
         ("mill 01 T04", "ER32 collet chuck"),
     ]:
         await search.fill(value)
@@ -643,7 +674,11 @@ async def test_shop_floor_shorthand_in_both_searches(page: Page) -> None:
     await page.locator('[data-slot="T17"]').click()
     dialog = page.get_by_role("dialog")
     picker = dialog.get_by_role("combobox")
-    for value, name in [("3mm", "Spot drill"), ("DR06", "Carbide drill")]:
+    for value, name in [
+        ("3mm", "Spot drill"),
+        ("6.350 mm", "Stub cutter"),
+        ("DR06", "Carbide drill"),
+    ]:
         await picker.fill(value)
         await expect(dialog.get_by_role("option")).to_have_count(1)
         await expect(dialog.get_by_role("option")).to_contain_text(name)
