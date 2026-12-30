@@ -63,7 +63,11 @@ async fn store(dir: &TempDir) -> Store {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enroll_place_break_replay_and_undo() {
     let dir = tempfile::tempdir().unwrap();
-    let ctx = Context::new(store(&dir).await)
+    let shop = store(&dir).await;
+    shop.directory().from_bridge(serde_json::from_value(json!({"machines":[
+        {"id":"mill","name":"Sample mill","available":true,"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,"tools":[{"tool_id":"02","pocket":5,"state":"in_pocket"}]}}
+    ]})).unwrap()).await.unwrap();
+    let ctx = Context::new(shop)
         .with_token(OP, Access::Operator)
         .unwrap()
         .with_token(READ, Access::Reader)
@@ -71,8 +75,10 @@ async fn enroll_place_break_replay_and_undo() {
     let server = api::start("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
     let url = format!("http://{}", server.local_addr());
     assert_eq!(invoke(&url, &["system"], b"")["access"], "operator");
+    let fleet = invoke(&url, &["machines"], b"");
+    assert_eq!(fleet["machines"][0]["tools"][0]["slot"], "T2");
     for (id, kind, name) in [
-        ("mill", "machine", "Sample mill"),
+        ("vise", "vise", "Sample vise"),
         ("drill", "drill", "Stub drill"),
     ] {
         let item = invoke(
@@ -97,7 +103,10 @@ async fn enroll_place_break_replay_and_undo() {
         b"",
     );
     assert_eq!(mounted["mounts"][0]["slot"], "T2");
-    assert_eq!(invoke(&url, &["tools", "mill"], b""), json!([mounted]));
+    assert_eq!(
+        invoke(&url, &["tools", "mill"], b"")["paired"],
+        json!([mounted])
+    );
     let broken = [
         "broke",
         "drill",

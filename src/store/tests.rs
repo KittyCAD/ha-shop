@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    model::{Details, Geometry, Mount},
+    model::{Details, Geometry, Kind, Mount},
     ramp::RampLine,
 };
 use sqlx::{QueryBuilder, Row, Sqlite};
@@ -80,8 +80,10 @@ fn line(index: u32) -> RampLine {
 #[tokio::test]
 async fn break_in_spindle_preserves_holder_and_spares_even_when_another_machine_is_down() {
     let (_dir, store) = setup().await;
-    let mill = create(&store, "mill", Kind::Machine, 1).await;
-    let lathe = create(&store, "lathe", Kind::Machine, 1).await;
+    store.directory().from_bridge(serde_json::from_value(serde_json::json!({"machines":[
+        {"id":"mill","name":"Mill","available":true,"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,"tools":[{"tool_id":"7","pocket":0,"state":"active","tool_type":"drill"}]}},
+        {"id":"lathe","name":"Lathe","available":false}
+    ]})).unwrap()).await.unwrap();
     let drill = create(&store, "drill", Kind::Drill, 3).await;
     let holder = create(&store, "holder", Kind::Holder, 1).await;
     let drill = act(&store, &drill, "slot1", install("mill", "t07"))
@@ -95,7 +97,7 @@ async fn break_in_spindle_preserves_holder_and_spares_even_when_another_machine_
         .unwrap();
     let other = create(&store, "other", Kind::EndMill, 1).await;
     assert!(matches!(
-        act(&store, &other, "busy", install("mill", "T07")).await,
+        act(&store, &other, "busy", install("mill", "7")).await,
         Err(Conflict(_))
     ));
     assert!(matches!(
@@ -104,10 +106,10 @@ async fn break_in_spindle_preserves_holder_and_spares_even_when_another_machine_
     ));
     assert_eq!(store.get("other").await.unwrap(), other);
     assert!(matches!(
-        act(&store, &mill, "close", Action::Retire).await,
+        act(&store, &other, "unknown", install("unknown", "T16")).await,
         Err(Conflict(_))
     ));
-    act(&store, &lathe, "down", broken()).await.unwrap();
+    assert_eq!(drill.mounts[1].paired_type.as_deref(), Some("drill"));
     let failure = Action::Break {
         mount: Some(position("mill", "T07")),
     };
@@ -123,14 +125,15 @@ async fn break_in_spindle_preserves_holder_and_spares_even_when_another_machine_
         .unwrap();
     assert_eq!(changed.stock.available, 1);
     assert_eq!(changed.stock.broken, 1);
-    assert_eq!(changed.mounts, vec![position("lathe", "T08")]);
-    assert_eq!(store.tools("mill").await.unwrap(), vec![holder]);
+    assert_eq!(changed.mounts.len(), 1);
+    assert_eq!(changed.mounts[0].position, position("lathe", "T8"));
+    assert_eq!(store.tools("mill").await.unwrap().paired, vec![holder]);
     assert_eq!(event.action, "broken");
     assert_eq!(
         act(&store, &drill, "failure", failure).await.unwrap(),
         changed
     );
-    let replacement = act(&store, &other, "busy", install("mill", "T07"))
+    let replacement = act(&store, &other, "busy", install("mill", "7"))
         .await
         .unwrap();
     let undo = Action::Undo {
@@ -421,7 +424,7 @@ async fn query_plans_on_representative_inventory() {
           INSERT INTO products SELECT 'p'||n,'part'||n,json_object('name','Tool '||n) FROM series;
         INSERT INTO inventory SELECT 'a'||id,id,1,json_object('available',4) FROM products;
         INSERT INTO inventory SELECT 'b'||id,id,1,json_object('available',2) FROM products;
-        INSERT INTO mounts SELECT 'ap'||(1+rowid%10),'T'||rowid,'cutter', 'bp'||rowid FROM products WHERE rowid<=300;
+        INSERT INTO mounts SELECT 'ap'||(1+rowid%10),'T'||rowid,'cutter', 'bp'||rowid,'drill' FROM products WHERE rowid<=300;
         WITH RECURSIVE history(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<10)
           INSERT INTO events(item_id,actor,action,snapshot) SELECT i.id,'test','received',i.state FROM inventory i, history;
         INSERT INTO ramp_lines SELECT 'line'||id,'v',id FROM inventory;
@@ -440,7 +443,6 @@ async fn query_plans_on_representative_inventory() {
         ("product", FIND_PRODUCT, "sqlite_autoindex_products"),
         ("part", FIND_PART, "sqlite_autoindex_products"),
         ("bins", STOCK_IDS, "product_stock"),
-        ("machine check", OCCUPIED, "PRIMARY KEY"),
         ("current cursor", CURSOR, "SEARCH events"),
         ("edit", EDIT_PRODUCT, "sqlite_autoindex_products"),
         ("update", UPDATE_STOCK, "sqlite_autoindex_inventory"),
@@ -474,4 +476,78 @@ async fn query_plans_on_representative_inventory() {
             assert!(!plan.contains("SCAN "));
         }
     }
+}
+#[tokio::test]
+async fn changing_tools_flags_pairs_without_moving_stock_and_deleted_machines_do_not_strand_cutters()
+ {
+    let (_dir, store) = setup().await;
+    let report = |n: u32, pocket: i32, kind: &str| {
+        serde_json::from_value(serde_json::json!({"machines":[{"id":"mill","name":"Example","available":true,"tools":{
+            "table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+            "tools":[{"tool_id":n.to_string(),"pocket":pocket,"state":if pocket==0{"active"}else{"in_pocket"},"tool_type":kind}]
+        }}]})).unwrap()
+    };
+    let source = store.directory();
+    source.from_bridge(report(7, 2, "drill")).await.unwrap();
+    let part = create(&store, "bit", Kind::Drill, 2).await;
+    assert!(
+        act(&store, &part, "wrong", install("mill", "T9"))
+            .await
+            .is_err()
+    );
+    let placed = act(&store, &part, "place", install("mill", "T7"))
+        .await
+        .unwrap();
+    source.from_bridge(report(7, 0, "drill")).await.unwrap();
+    assert!(store.tools("mill").await.unwrap().needs_review.is_empty());
+    for data in [report(7, 0, "tap"), report(9, 2, "drill")] {
+        source.from_bridge(data).await.unwrap();
+        assert!(
+            store
+                .tools("mill")
+                .await
+                .unwrap()
+                .needs_review
+                .contains("T7")
+        );
+        assert_eq!(store.get("bit").await.unwrap(), placed);
+    }
+    source
+        .from_bridge(serde_json::from_value(serde_json::json!({"machines":[]})).unwrap())
+        .await
+        .unwrap();
+    let orphan = store.tools("mill").await.unwrap();
+    assert!(orphan.machine.is_none());
+    assert_eq!(orphan.paired.len(), 1);
+    assert_eq!(
+        act(&store, &part, "place", install("mill", "T7"))
+            .await
+            .unwrap(),
+        placed
+    );
+    let removed = act(
+        &store,
+        &placed,
+        "out",
+        Action::Remove {
+            mount: position("mill", "t07"),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed.stock.available, 2);
+    let sequence = store
+        .changes(None, 0, 10)
+        .await
+        .unwrap()
+        .events
+        .last()
+        .unwrap()
+        .sequence;
+    assert!(
+        act(&store, &removed, "undo", Action::Undo { sequence })
+            .await
+            .is_err()
+    );
+    assert!(matches!(store.tools("mill").await, Err(NotFound)));
 }

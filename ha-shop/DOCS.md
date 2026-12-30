@@ -60,6 +60,20 @@ existing entry. No pairing material is copied into the YAML or the entry.
 A fresh credential may be generated in memory for each pod. The database must
 be persistent; the bridge file should not be.
 
+## Haas Stats
+
+For a regular Home Assistant install, set up the [Haas Stats integration](https://github.com/KittyCAD/haas-stats).
+Shop discovers a single loaded collector automatically. Enroll or rename machines
+there. For a same-pod deployment, configure `SHOP_HAAS_URL=http://127.0.0.1:8080`
+on Shop. A standalone server can also point to a dedicated HTTPS collector and
+use `SHOP_HAAS_TOKEN_FILE`. Only one source is used at a time.
+
+In **Machines**, choose a reported tool number and select **Pair inventory**.
+Search for an available holder or cutter and confirm the physical pairing.
+When the machine cannot report a table, verify the number at the machine.
+For a vise, plate or other fixture, open the item, choose **Pair to machine**
+and enter its table position. Live reports never alter counts.
+
 ## Report a broken piece
 
 Open a record, select **Report broken**, then choose the spare or machine

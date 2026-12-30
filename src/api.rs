@@ -18,6 +18,7 @@ use subtle::ConstantTimeEq;
 use crate::{
     VERSION,
     error::Error,
+    haas::{Fleet, MachineTools, Telemetry},
     model::{Changes, CreateItem, Filter, Item, Product, RecordEvent, Snapshot, Summary},
     ramp::{Apply, Preview, RampBatch},
     store::{Store, Write},
@@ -172,7 +173,7 @@ async fn inventory(req: Request, q: Query<Filter>) -> Result<Reply<Snapshot>, Ht
     authenticate(&req)?;
     Ok(reply(req.context().store.snapshot(&q.into_inner()).await?))
 }
-/// Create a bin, serialized asset or machine. Requires Idempotency-Key.
+/// Create a bin or serialized asset. Requires Idempotency-Key.
 #[endpoint {method=POST,path="/v1/inventory",tags=["inventory"]}]
 async fn create(req: Request, body: TypedBody<CreateItem>) -> Result<Reply<Item>, HttpError> {
     Ok(item_reply(
@@ -217,9 +218,33 @@ async fn revise(
             .await?,
     ))
 }
-/// List manually confirmed tool placements. This never queries a controller.
+/// Read the Haas Stats machine directory and current tool tables.
+#[endpoint {method=GET,path="/v1/machines",tags=["inventory"]}]
+async fn machines(req: Request) -> Result<Reply<Fleet>, HttpError> {
+    authenticate(&req)?;
+    Ok(reply(req.context().store.directory().snapshot().await))
+}
+/// Private, ephemeral telemetry transport for the HA integration only. Never
+/// registered in the HA HTTP proxy; disabled with a direct collector.
+#[endpoint {method=POST,path="/v1/internal/haas",unpublished=true}]
+async fn haas(req: Request, body: TypedBody<Telemetry>) -> Result<Reply<bool>, HttpError> {
+    if authenticate(&req)? != Access::Bridge {
+        return Err(HttpError::for_client_error(
+            None,
+            Status::FORBIDDEN,
+            "HA bridge required".into(),
+        ));
+    }
+    req.context()
+        .store
+        .directory()
+        .from_bridge(body.into_inner())
+        .await?;
+    Ok(reply(true))
+}
+/// Inspect reported tools, confirmed inventory and conflicting observations.
 #[endpoint {method=GET,path="/v1/machines/{id}/tools",tags=["inventory"]}]
-async fn tools(req: Request, path: Path<Id>) -> Result<Reply<Vec<Item>>, HttpError> {
+async fn tools(req: Request, path: Path<Id>) -> Result<Reply<MachineTools>, HttpError> {
     authenticate(&req)?;
     Ok(reply(
         req.context().store.tools(&path.into_inner().id).await?,
@@ -332,6 +357,8 @@ async fn static_asset(_req: Request, path: Path<Id>) -> Result<Response<Body>, H
     match path.into_inner().id.as_str() {
         "kit.js" => asset("text/javascript", ha_app_ui::SCRIPT),
         "kit.css" => asset("text/css", ha_app_ui::STYLESHEET),
+        "assembly.js" => asset("text/javascript", ha_app_ui::web_asset!("assembly.js")),
+        "machines.js" => asset("text/javascript", ha_app_ui::web_asset!("machines.js")),
         "shop.js" => asset("text/javascript", ha_app_ui::web_asset!("shop.js")),
         "shop.css" => asset("text/css", ha_app_ui::web_asset!("shop.css")),
         _ => Err(Error::NotFound.into()),
@@ -340,7 +367,7 @@ async fn static_asset(_req: Request, path: Path<Id>) -> Result<Response<Body>, H
 
 fn description() -> Result<ApiDescription<Arc<Context>>> {
     let mut api = ApiDescription::new();
-    let endpoints: [dropshot::ApiEndpoint<Arc<Context>>; 16] = [
+    let endpoints: [dropshot::ApiEndpoint<Arc<Context>>; 18] = [
         health.into(),
         system.into(),
         summary.into(),
@@ -349,6 +376,8 @@ fn description() -> Result<ApiDescription<Arc<Context>>> {
         get_item.into(),
         get_product.into(),
         revise.into(),
+        machines.into(),
+        haas.into(),
         tools.into(),
         record.into(),
         history.into(),

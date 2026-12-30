@@ -2,6 +2,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use ha_shop::{
     api::System,
+    haas::{Feed, Fleet, MachineTools, TableKind},
     model::{
         self, Action, Changes, CreateItem, Details, Filter, Geometry, Item, Kind, Mount, Product,
         RecordEvent, Snapshot, Summary,
@@ -118,7 +119,9 @@ enum Command {
     Get(ItemId),
     /// Read a shared product definition.
     Product(ItemId),
-    /// List manually confirmed placements on a machine.
+    /// List read-only enrollments and availability from Haas Stats.
+    Machines,
+    /// Inspect reported slots alongside their paired inventory.
     Tools(ItemId),
     /// Register a new product and its first bin or unit.
     Add {
@@ -273,6 +276,116 @@ fn output(value: &impl Serialize) -> Result<()> {
     writeln!(stdout)?;
     Ok(())
 }
+fn list_machines(fleet: &Fleet) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match fleet.status {
+        Feed::NotConnected => writeln!(out, "Haas Stats is not connected.")?,
+        Feed::Unavailable => writeln!(
+            out,
+            "Haas Stats unavailable. Showing last known enrollments."
+        )?,
+        Feed::Current if fleet.machines.is_empty() => {
+            writeln!(out, "No machines enrolled in Haas Stats.")?
+        }
+        Feed::Current => (),
+    }
+    for machine in &fleet.machines {
+        let state = if fleet.status != Feed::Current {
+            "unknown"
+        } else if machine.available {
+            "online"
+        } else {
+            "offline"
+        };
+        let count = machine
+            .tools
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), |t| t.len().to_string());
+        writeln!(
+            out,
+            "{:<20} {:<8} {:>3} reported   {}  {}",
+            machine.id,
+            state,
+            count,
+            machine.name,
+            machine.model.as_deref().unwrap_or("")
+        )?;
+    }
+    Ok(())
+}
+fn list_tools(id: &str, tools: &MachineTools) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    let reported = tools.machine.as_ref().and_then(|m| m.tools.as_ref());
+    let lathe = tools
+        .machine
+        .as_ref()
+        .is_some_and(|m| m.table_kind == Some(TableKind::Lathe));
+    let mut slots = std::collections::BTreeMap::<&str, Vec<String>>::new();
+    for item in &tools.paired {
+        for p in &item.mounts {
+            if p.machine_id == id {
+                slots.entry(&p.slot).or_default().push(format!(
+                    "{}: {} ({})",
+                    item.product.kind.role()?,
+                    item.product.name,
+                    item.id
+                ));
+            }
+        }
+    }
+    match reported {
+        None => writeln!(
+            out,
+            "Tool table unavailable. Only physical pairings are shown."
+        )?,
+        Some(rows) if rows.is_empty() => writeln!(out, "All tool numbers reported unassigned.")?,
+        Some(rows) => {
+            for t in rows {
+                let state = if t.active {
+                    "active".to_owned()
+                } else {
+                    format!(
+                        "{} {}",
+                        if lathe { "station" } else { "pocket" },
+                        t.pocket.unwrap_or_default()
+                    )
+                };
+                let pairs = slots.remove(t.slot.as_str()).unwrap_or_default();
+                writeln!(
+                    out,
+                    "{:<7} {:<13} {:<12} {}{}",
+                    t.slot,
+                    state,
+                    t.tool_type.as_deref().unwrap_or("-"),
+                    if pairs.is_empty() {
+                        "unpaired".to_owned()
+                    } else {
+                        pairs.join(" + ")
+                    },
+                    if tools.needs_review.contains(&t.slot) {
+                        " [review]"
+                    } else {
+                        ""
+                    }
+                )?;
+            }
+        }
+    }
+    for (slot, pairs) in slots {
+        writeln!(
+            out,
+            "{slot:<7} {:<26} {}",
+            if tools.needs_review.contains(slot) {
+                "[review]"
+            } else {
+                "paired only"
+            },
+            pairs.join(" + ")
+        )?;
+    }
+    Ok(())
+}
+
 fn list(rows: &[Item]) -> Result<()> {
     let mut out = std::io::stdout().lock();
     writeln!(
@@ -511,12 +624,21 @@ async fn main() -> Result<()> {
         Command::Product(item) => {
             output(&send::<Product>(api.get(&format!("/products/{}", item.id))).await?)
         }
-        Command::Tools(item) => {
-            let items = send::<Vec<Item>>(api.get(&format!("/machines/{}/tools", item.id))).await?;
+        Command::Machines => {
+            let fleet = send::<Fleet>(api.get("/machines")).await?;
             if cli.json {
-                output(&items)
+                output(&fleet)
             } else {
-                list(&items)
+                list_machines(&fleet)
+            }
+        }
+        Command::Tools(item) => {
+            let tools =
+                send::<MachineTools>(api.get(&format!("/machines/{}/tools", item.id))).await?;
+            if cli.json {
+                output(&tools)
+            } else {
+                list_tools(&item.id, &tools)
             }
         }
         Command::Add {

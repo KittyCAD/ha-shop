@@ -9,15 +9,16 @@ use sqlx::{
 use crate::{
     VERSION,
     error::Error::{self, Conflict, Invalid, NotFound, Revision},
+    haas::{Directory, Fleet, MachineTools},
     model::{
-        self, Action, Changes, CreateItem, Event, Filter, Item, Kind, Product, RecordEvent,
-        Snapshot, Stock, Summary,
+        self, Action, Changes, CreateItem, Event, Filter, Item, Product, RecordEvent, Snapshot,
+        Stock, Summary,
     },
     ramp::{Apply, Decision, Preview, Proposed, RampBatch},
 };
 
 #[derive(Clone)]
-pub struct Store(SqlitePool);
+pub struct Store(SqlitePool, Directory);
 
 #[derive(FromRow)]
 struct ItemRow {
@@ -72,7 +73,6 @@ const REPLAY: &str = "SELECT fingerprint,response FROM operations WHERE actor=? 
 const FIND_PRODUCT: &str = "SELECT spec FROM products WHERE id=?";
 const FIND_PART: &str = "SELECT id FROM products WHERE part_key=?";
 const STOCK_IDS: &str = "SELECT id FROM inventory WHERE product_id=? ORDER BY id";
-const OCCUPIED: &str = "SELECT EXISTS(SELECT 1 FROM mounts WHERE machine_id=?)";
 
 const READY: &str = "SELECT 1 FROM inventory LIMIT 1";
 const SAVE_REPLAY: &str = "INSERT INTO operations(actor,key,fingerprint,response) VALUES(?,?,?,?)";
@@ -82,7 +82,8 @@ const ADD_PRODUCT: &str = "INSERT INTO products(id,part_key,spec) VALUES(?,?,?)"
 const ADD_STOCK: &str = "INSERT INTO inventory(id,product_id,revision,state) VALUES(?,?,1,?)";
 const UPDATE_STOCK: &str = "UPDATE inventory SET revision=?,state=? WHERE id=?";
 const UNMOUNT: &str = "DELETE FROM mounts WHERE machine_id=? AND slot=? AND role=? AND item_id=?";
-const MOUNT: &str = "INSERT INTO mounts(machine_id,slot,role,item_id) VALUES(?,?,?,?)";
+const MOUNT: &str =
+    "INSERT INTO mounts(machine_id,slot,role,item_id,paired_type) VALUES(?,?,?,?,?)";
 const APPEND: &str = "INSERT INTO events(item_id,actor,action,note,snapshot) VALUES(?,?,?,?,?)";
 const REMEMBER_LINE: &str = "INSERT INTO ramp_lines(source_key,fingerprint,item_id) VALUES(?,?,?)";
 
@@ -104,7 +105,13 @@ impl Store {
             .connect_with(options)
             .await?;
         sqlx::migrate!().run(&pool).await?;
-        Ok(Self(pool))
+        Ok(Self(pool, Directory::default()))
+    }
+    pub fn directory(&self) -> &Directory {
+        &self.1
+    }
+    pub fn directory_mut(&mut self) -> &mut Directory {
+        &mut self.1
     }
     pub async fn close(&self) {
         self.0.close().await;
@@ -201,17 +208,16 @@ impl Store {
             .await?
             .ok_or(NotFound)
     }
-    pub async fn tools(&self, id: &str) -> Result<Vec<Item>, Error> {
-        let mut tx = self.0.begin().await?;
-        if get(&mut tx, id).await?.product.kind != Kind::Machine {
-            return Err(Invalid("not a machine"));
-        }
-        let rows = sqlx::query_as::<_, ItemRow>(MOUNTED)
+    pub async fn tools(&self, id: &str) -> Result<MachineTools, Error> {
+        model::identifier(id)?;
+        let paired = sqlx::query_as::<_, ItemRow>(MOUNTED)
             .bind(id)
-            .fetch_all(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        rows.into_iter().map(ItemRow::decode).collect()
+            .fetch_all(&self.0)
+            .await?
+            .into_iter()
+            .map(ItemRow::decode)
+            .collect::<Result<Vec<_>, _>>()?;
+        self.directory().snapshot().await.with_pairings(id, paired)
     }
     pub async fn changes(
         &self,
@@ -308,16 +314,9 @@ impl Store {
             } else {
                 item.apply(&body.change)?
             };
-            if item.stock.retired
-                && sqlx::query_scalar::<_, bool>(OCCUPIED)
-                    .bind(id)
-                    .fetch_one(&mut *db)
-                    .await?
-            {
-                return Err(Conflict("remove mounted items before retiring the machine"));
-            }
             if item.mounts != mounts {
-                set_mounts(db, &item, &mounts).await?;
+                let fleet = self.directory().snapshot().await;
+                set_mounts(db, &mut item, &mounts, &fleet, action == "undo").await?;
             }
             update(db, &mut item).await?;
             log(db, &item, actor, action, body.note.as_deref()).await?;
@@ -351,12 +350,7 @@ impl Store {
                 .await?;
             if current.product.kind != spec.kind {
                 for stock_id in &ids {
-                    if !get(db, stock_id).await?.mounts.is_empty()
-                        || sqlx::query_scalar::<_, bool>(OCCUPIED)
-                            .bind(stock_id)
-                            .fetch_one(&mut *db)
-                            .await?
-                    {
+                    if !get(db, stock_id).await?.mounts.is_empty() {
                         return Err(Conflict("remove mounts before changing the category"));
                     }
                 }
@@ -468,12 +462,18 @@ async fn update(db: &mut SqliteConnection, item: &mut Item) -> Result<(), Error>
 }
 async fn set_mounts(
     db: &mut SqliteConnection,
-    item: &Item,
-    prior: &[model::Mount],
+    item: &mut Item,
+    prior: &[model::Placement],
+    fleet: &Fleet,
+    undo: bool,
 ) -> Result<(), Error> {
     // Removing a broken cutter must still work if another copy is on an
     // unavailable machine. Only validate the positions that are being added.
-    if item.mounts.windows(2).any(|pair| pair[0] == pair[1]) {
+    if item
+        .mounts
+        .windows(2)
+        .any(|pair| pair[0].position == pair[1].position)
+    {
         return Err(Conflict("this slot is already occupied"));
     }
     for m in prior.iter().filter(|m| !item.mounts.contains(m)) {
@@ -485,19 +485,18 @@ async fn set_mounts(
             .execute(&mut *db)
             .await?;
     }
-    for m in item.mounts.iter().filter(|m| !prior.contains(m)) {
-        let target = get(db, &m.machine_id).await?;
-        if target.product.kind != Kind::Machine
-            || target.stock.retired
-            || target.stock.available != 1
-        {
-            return Err(Conflict("select an available machine"));
+    for m in item.mounts.iter_mut().filter(|m| !prior.contains(m)) {
+        let role = item.product.kind.role()?;
+        let current = fleet.placement_type(&m.position, role)?;
+        if !undo {
+            m.paired_type = current;
         }
         sqlx::query(MOUNT)
             .bind(&m.machine_id)
             .bind(&m.slot)
-            .bind(item.product.kind.role()?)
+            .bind(role)
             .bind(&item.id)
+            .bind(&m.paired_type)
             .execute(&mut *db)
             .await
             .map_err(conflict)?;
@@ -594,9 +593,7 @@ async fn intake(
         };
         if item.stock.retired
             || (line.item_id.is_none()
-                && (item.stock.details.serial.is_some()
-                    || item.product.kind != spec.kind
-                    || (target.is_some() && spec.kind == Kind::Machine)))
+                && (item.stock.details.serial.is_some() || item.product.kind != spec.kind))
         {
             lines.push(Proposed {
                 index,

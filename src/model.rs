@@ -9,7 +9,6 @@ use crate::error::Error::{self, Conflict, Invalid};
 #[serde(rename_all = "snake_case")]
 #[value(rename_all = "snake_case")]
 pub enum Kind {
-    Machine,
     Drill,
     SpotDrill,
     EndMill,
@@ -33,9 +32,7 @@ pub enum Kind {
 impl Kind {
     pub fn role(self) -> Result<&'static str, Error> {
         match self {
-            Self::Machine | Self::Other | Self::Consumable => {
-                Err(Invalid("item cannot be mounted"))
-            }
+            Self::Other | Self::Consumable => Err(Invalid("item cannot be mounted")),
             Self::Vise | Self::Jaw | Self::Plate | Self::Fixture => Ok("fixture"),
             Self::Holder | Self::Collet | Self::Extension => Ok("holder"),
             _ => Ok("cutter"),
@@ -117,12 +114,26 @@ pub struct Mount {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Placement {
+    #[serde(flatten)]
+    pub position: Mount,
+    /// Reported at pairing time. Never accepted in an install request.
+    pub paired_type: Option<String>,
+}
+impl std::ops::Deref for Placement {
+    type Target = Mount;
+    fn deref(&self) -> &Self::Target {
+        &self.position
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Item {
     pub id: String,
     pub revision: i64,
     pub product: Product,
     pub stock: Stock,
-    pub mounts: Vec<Mount>,
+    pub mounts: Vec<Placement>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -343,7 +354,8 @@ impl Product {
 impl Mount {
     pub fn normalized(&self) -> Result<Self, Error> {
         identifier(&self.machine_id)?;
-        let slot = self.slot.trim().to_uppercase();
+        let raw = self.slot.trim().to_uppercase();
+        let slot = crate::haas::number(&raw).map_or(raw, |n| format!("T{n}"));
         identifier(&slot)?;
         Ok(Self {
             machine_id: self.machine_id.clone(),
@@ -364,10 +376,8 @@ impl Item {
             text(serial, 128)?;
         }
         let total = u64::from(stock.available) + u64::from(stock.broken) + self.mounts.len() as u64;
-        if total > 1 && (stock.details.serial.is_some() || self.product.kind == Kind::Machine) {
-            return Err(Invalid(
-                "machines and serialized units are tracked one at a time",
-            ));
+        if total > 1 && stock.details.serial.is_some() {
+            return Err(Invalid("serialized units are tracked one at a time"));
         }
         Ok(())
     }
@@ -418,7 +428,7 @@ impl Item {
             let index = self
                 .mounts
                 .iter()
-                .position(|m| *m == mount)
+                .position(|m| m.position == mount)
                 .ok_or(Conflict("item is not mounted there"))?;
             self.mounts.remove(index);
             Ok(())
@@ -458,8 +468,11 @@ impl Item {
             Action::Install { mount } => {
                 self.product.kind.role()?;
                 take(&mut s.available)?;
-                self.mounts.push(mount.normalized()?);
-                self.mounts.sort();
+                self.mounts.push(Placement {
+                    position: mount.normalized()?,
+                    paired_type: None,
+                });
+                self.mounts.sort_by(|a, b| a.position.cmp(&b.position));
                 "installed"
             }
             Action::Remove { mount } => {

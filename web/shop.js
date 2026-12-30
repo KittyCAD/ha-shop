@@ -1,7 +1,10 @@
 import {
   createAppNavigation,
   createStatusBadge,
-  createStatusFilterGroup,
+  createMetricGroup,
+  createFilterToolbar,
+  createSearchPicker,
+  mountNavigation,
   dismissOnBackdrop,
   isPlainNavigationClick,
   mountAppShell,
@@ -9,9 +12,15 @@ import {
   setButtonIcon,
   setNotice,
 } from "./kit.js";
+import { assembly, partPreview, role, slotsFor } from "./assembly.js";
+import {
+  equipmentCard,
+  link,
+  locationText,
+  renderMachines,
+} from "./machines.js";
 
 const kinds = {
-  machine: "Machine",
   drill: "Drill",
   spot_drill: "Spot drill",
   end_mill: "End mill",
@@ -183,7 +192,7 @@ function input(form, name, title, value, options = {}) {
   return control;
 }
 function facts(lines) {
-  const details = el("dl", "facts");
+  const details = el("dl", "kit-detail-list");
   for (const [title, value] of lines) {
     if (value == null || value === "") continue;
     const pair = el("div");
@@ -219,7 +228,10 @@ class ShopPanel extends HTMLElement {
   #opener;
   #nav;
   #shell;
-  #statuses;
+  #views;
+  #toolbar;
+  #returnTo = "/";
+  #fleet = { status: "not_connected", machines: [] };
   #pending;
   #standalone;
 
@@ -265,16 +277,26 @@ class ShopPanel extends HTMLElement {
         </form>
         <p id="notice"></p>
         <p id="problem" role="alert" hidden></p>
+        <nav id="views" hidden></nav>
         <section id="inventory" aria-label="Inventory" hidden>
-          <div class="tools">
-            <input id="search" type="search" placeholder="Search inventory" aria-label="Search inventory">
-            <select id="kind" aria-label="Category"><option value="">All types</option></select>
+          <div id="equipment-tools" class="kit-filter-toolbar">
+            <div class="kit-filter-search"><label>Search inventory<input id="search" type="search" placeholder="Name, part, or location" autocomplete="off"></label></div>
+            <details id="equipment-filters" class="kit-disclosure">
+              <summary>Filters</summary>
+              <div class="kit-filter-fields">
+                <label>Manufacturer<select id="maker"><option value="">All</option></select></label>
+                <label>Location<select id="location"><option value="">All</option></select></label>
+                <label>Category<select id="kind"><option value="">All</option></select></label>
+                <label>Status<select id="condition"></select></label>
+              </div>
+            </details>
+            <button id="clear" class="quiet" type="button" hidden>Clear filters</button>
           </div>
-          <div id="filters"></div>
-          <h1 class="sr" id="result-count" aria-live="polite">Inventory</h1>
-          <ul id="rows" aria-labelledby="result-count"></ul>
-          <section id="empty" hidden></section>
+          <div id="rows" class="equipment-grid kit-gallery"></div>
+          <section class="empty" id="empty" hidden></section>
+          <p class="muted" id="result-count" role="status"></p>
         </section>
+        <section id="machines" aria-label="Machines" hidden></section>
       </main>
       <footer></footer>
       <dialog id="dialog" class="dialog-panel" aria-labelledby="heading">
@@ -293,6 +315,7 @@ class ShopPanel extends HTMLElement {
       () => this.#nav.go("/new", { opener: add }),
       "",
     );
+    setButtonIcon(add, "add", "Add item");
     add.id = "add";
     add.hidden = true;
     const actions = [refresh, add];
@@ -306,6 +329,8 @@ class ShopPanel extends HTMLElement {
       header: this.#root.querySelector("header"),
       footer: this.#root.querySelector("footer"),
       name: "Shop",
+      viewBar: this.#get("views"),
+      refresh,
       actions,
       brand: [glyph("vise")],
       sourceUrl: "https://github.com/KittyCAD/ha-shop",
@@ -334,18 +359,14 @@ class ShopPanel extends HTMLElement {
     });
     for (const [id, title] of Object.entries(kinds))
       this.#get("kind").add(new Option(title, id));
-    this.#get("kind").onchange = this.#get("search").oninput = () =>
-      this.#render();
-    this.#statuses = createStatusFilterGroup(this.#get("filters"), {
-      label: "Inventory status",
-      onSelect: (id) => {
-        this.#active = id;
-        this.#render();
-        this.#get("filters")
-          .querySelector('[aria-pressed="true"]')
-          ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-      },
+    for (const id of ["kind", "location", "maker", "condition"])
+      this.#get(id).onchange = () => this.#render();
+    this.#get("search").oninput = () => this.#render();
+    this.#toolbar = createFilterToolbar(this.#get("equipment-filters"), {
+      clear: this.#get("clear"),
+      onClear: () => this.#reset(false),
     });
+    this.#get("equipment-filters").open = false;
     setNotice(this.#get("notice"), "");
     const dialog = this.#get("dialog");
     this.#get("close").onclick = () => this.#dismiss();
@@ -358,13 +379,36 @@ class ShopPanel extends HTMLElement {
       scope: "haShop",
       base: new URL(location.pathname, location.origin),
       parse: (path) =>
-        /^\/(?:new|item\/[a-zA-Z0-9_-]{1,96})?$/.test(path) ? path : null,
+        /^\/(?:new|item\/[a-zA-Z0-9_-]{1,96}|machines(?:\/[a-zA-Z0-9_-]{1,96}(?:\/(?:T\d{1,10}|pair))?)?)?$/.test(
+          path,
+        )
+          ? path
+          : null,
       format: (route) => route,
       fallback: () => "/",
       render: (route, opener) => {
+        if (route.startsWith("/item/") && this.#route.startsWith("/machines"))
+          this.#returnTo = this.#route;
+        else if (route === "/" || route === "/new") this.#returnTo = "/";
         this.#route = route;
         if (opener) this.#opener = opener;
         this.#showRoute();
+      },
+    });
+    this.#views = mountNavigation(this.#get("views"), {
+      label: "Shop views",
+      active: "/",
+      items: [
+        { id: "/", label: "Inventory", href: this.#nav.url("/").href },
+        {
+          id: "/machines",
+          label: "Machines",
+          href: this.#nav.url("/machines").href,
+        },
+      ],
+      onNavigate: (route, event) => {
+        event.preventDefault();
+        this.#nav.go(route);
       },
     });
     this.#nav.start();
@@ -381,7 +425,7 @@ class ShopPanel extends HTMLElement {
     this.#timer = setInterval(() => {
       if (this.#auth && !dialog.open && !document.hidden && !this.#busy)
         this.#refresh(false);
-    }, 45000);
+    }, 15000);
   }
 
   #signOut() {
@@ -390,6 +434,10 @@ class ShopPanel extends HTMLElement {
     this.#auth = false;
     this.#pending = null;
     this.#items = [];
+    this.#fleet = { status: "not_connected", machines: [] };
+    this.#get("views").hidden = this.#get("machines").hidden = true;
+    this.#get("machines").replaceChildren();
+    this.#returnTo = "/";
     this.#role = "reader";
     this.#get("inventory").hidden = true;
     this.#get("add").hidden = true;
@@ -465,14 +513,19 @@ class ShopPanel extends HTMLElement {
     setButtonBusy(refresh, true);
     this.#get("problem").hidden = true;
     try {
-      const [info, snapshot] = await Promise.all([
+      const [info, snapshot, fleet] = await Promise.all([
         this.#request("system"),
         this.#request("inventory?include_retired=true"),
+        this.#request("machines"),
       ]);
       if (generation !== this.#generation || !this.isConnected) return;
       const first = !this.#auth;
       const changed =
-        snapshot.cursor !== this.cursor || first || info.access !== this.#role;
+        snapshot.cursor !== this.cursor ||
+        first ||
+        info.access !== this.#role ||
+        JSON.stringify(fleet) !== JSON.stringify(this.#fleet);
+      this.#fleet = fleet;
       this.cursor = snapshot.cursor;
       this.#items = snapshot.items.sort(
         (a, b) =>
@@ -483,8 +536,7 @@ class ShopPanel extends HTMLElement {
       this.#role = info.access;
       this.#auth = true;
       this.#get("login").hidden = true;
-      this.#get("inventory").hidden = false;
-      this.#get("add").hidden = this.#role !== "operator";
+      this.#get("views").hidden = false;
       if (this.#standalone) this.#get("sign-out").hidden = false;
       this.#shell.setVersion("v" + info.version);
       this.#shell.setStatus(
@@ -492,7 +544,7 @@ class ShopPanel extends HTMLElement {
         "ok",
       );
       if (changed) this.#render();
-      if (first) this.#showRoute();
+      if (first || (changed && !this.#get("dialog").open)) this.#showRoute();
       if (announce && !first)
         setNotice(this.#get("notice"), "Inventory refreshed.");
       else if (first) setNotice(this.#get("notice"), "");
@@ -510,30 +562,64 @@ class ShopPanel extends HTMLElement {
     }
   }
 
-  #reset() {
-    this.#active = "all";
-    this.#get("kind").value = "";
-    this.#get("search").value = "";
+  #reset(clearSearch = true) {
+    for (const id of ["kind", "maker", "location"]) this.#get(id).value = "";
+    this.#get("condition").value = "all";
+    if (clearSearch) this.#get("search").value = "";
     this.#render();
   }
 
   #render() {
-    const kind = this.#get("kind").value;
     const search = this.#get("search").value.trim().toLocaleLowerCase();
+    const kind = this.#get("kind").value;
+    const choices = (id, entries) => {
+      const select = this.#get(id);
+      const prior = select.value;
+      const values = [...new Set(entries.filter(Boolean))].sort((a, b) =>
+        a.localeCompare(b),
+      );
+      select.replaceChildren(
+        new Option("All", ""),
+        ...values.map((value) => new Option(value, value)),
+      );
+      select.value = values.includes(prior) ? prior : "";
+      return select.value;
+    };
+    const maker = choices(
+      "maker",
+      this.#items.map((i) => i.product.manufacturer),
+    );
+    const location = choices(
+      "location",
+      this.#items.map((i) => i.stock.details.location),
+    );
     const matched = this.#items.filter(
-      (i) => (!kind || i.product.kind === kind) && matches(i, search),
+      (i) =>
+        (!kind || i.product.kind === kind) &&
+        (!maker || i.product.manufacturer === maker) &&
+        (!location || i.stock.details.location === location) &&
+        matches(i, search),
     );
     const active = matched.filter((i) => !i.stock.retired);
     const subset = (id) => (id === "retired" ? matched : active);
-    const groups = filters.map(([id, label, tone, test]) => ({
-      id,
-      label,
-      tone,
-      count: subset(id).filter(test).length,
-    }));
-    this.#statuses.update(groups, this.#active);
+    const condition = this.#get("condition");
+    this.#active = condition.value || "all";
+    condition.replaceChildren(
+      ...filters.map(
+        ([id, label, , test]) =>
+          new Option(label + " (" + subset(id).filter(test).length + ")", id),
+      ),
+    );
+    condition.value = this.#active;
+    this.#toolbar.update(
+      [kind, maker, location, this.#active !== "all"].filter(Boolean).length,
+    );
     const selected = filters.find(([id]) => id === this.#active);
     const items = subset(this.#active).filter(selected[3]);
+    // As in Maintenance, keep text-only records together below the gallery.
+    items.sort(
+      (a, b) => Number(!!role(b.product.kind)) - Number(!!role(a.product.kind)),
+    );
     this.#get("result-count").textContent =
       items.length + (items.length === 1 ? " item" : " items");
     const focused = this.#root.activeElement?.dataset.item;
@@ -551,7 +637,8 @@ class ShopPanel extends HTMLElement {
         glyph("other"),
         el("h2", null, added ? "No matching items" : "No inventory yet"),
       );
-      if (added) empty.append(button("Clear filters", () => this.#reset()));
+      if (added)
+        empty.append(button("Show all inventory", () => this.#reset()));
       else
         empty.append(
           el(
@@ -559,7 +646,7 @@ class ShopPanel extends HTMLElement {
             null,
             this.#role === "reader"
               ? "No items have been registered."
-              : "Add a machine, tool or fixture. Ramp purchases appear here after review.",
+              : "Add a tool or fixture. Ramp purchases appear here after review.",
           ),
         );
     }
@@ -570,44 +657,45 @@ class ShopPanel extends HTMLElement {
   }
 
   #row(item) {
-    const row = el("li");
-    const route = "/item/" + item.id;
-    const link = el("a", "record");
-    link.href = this.#nav.url(route).href;
-    link.dataset.item = item.id;
-    link.onclick = (event) => {
-      if (isPlainNavigationClick(event)) {
-        event.preventDefault();
-        this.#nav.go(route, { opener: link });
-      }
-    };
     const { stock: s, product: p } = item;
-    const icon = el("span", "icon");
-    icon.append(glyph(p.kind));
-    const identity = el("span", "identity");
-    identity.append(
-      el("strong", null, p.name),
-      el("span", "secondary", label(item)),
+    const card = equipmentCard(
+      this.#nav,
+      "/item/" + item.id,
+      "item-" + item.id,
+      p.name,
+      join(p.manufacturer, p.part_number),
+      partPreview(item),
     );
-    const location = el("span", "location");
-    location.append(
-      el(
-        "span",
-        null,
-        s.details.location || (item.mounts.length ? "" : "No location"),
-      ),
-    );
-    if (item.mounts.length)
-      location.append(
+    card.dataset.item = item.id;
+    const copy = card.querySelector(".equipment-card-copy");
+    const stock = el("span", "equipment-card-meta free");
+    if (!s.retired && (!s.needs_count || s.available)) {
+      stock.append(
+        el("strong", null, String(s.available)),
+        document.createTextNode(" available"),
+      );
+      if (s.details.location) stock.append(document.createTextNode(" · "));
+    }
+    if (s.details.location)
+      stock.append(document.createTextNode(s.details.location));
+    if (stock.textContent) copy.append(stock);
+    if (item.mounts.length) {
+      const position = item.mounts[0];
+      const name =
+        this.#fleet.machines.find((m) => m.id === position.machine_id)?.name ??
+        position.machine_id;
+      copy.append(
         el(
           "span",
-          "mount",
+          "equipment-card-meta",
           join(
-            ...item.mounts.slice(0, 2).map(place),
-            item.mounts.length > 2 ? "+" + (item.mounts.length - 2) : "",
+            name,
+            position.slot,
+            item.mounts.length > 1 ? "+" + (item.mounts.length - 1) : "",
           ),
         ),
       );
+    }
     const badges = el("span", "badges");
     if (s.retired) badges.append(createStatusBadge("Retired"));
     else {
@@ -620,39 +708,77 @@ class ShopPanel extends HTMLElement {
       if (s.reorder_requested)
         badges.append(createStatusBadge("Reorder", "info"));
     }
-    const free = el("span", "free");
-    const unknown = s.needs_count && s.available === 0;
-    free.append(
-      el("strong", null, s.retired || unknown ? "?" : String(s.available)),
-      el("span", null, "available"),
-    );
-    link.append(
-      icon,
-      identity,
-      location,
-      badges,
-      free,
-      el("span", "chevron", "›"),
-    );
-    row.append(link);
-    return row;
+    if (badges.childElementCount) card.append(badges);
+    return card;
   }
+
   #dismiss() {
-    if (!this.#busy) this.#nav.backTo("/");
+    if (this.#busy) return;
+    this.#nav.backTo(
+      this.#route.startsWith("/machines/")
+        ? this.#route.split("/").slice(0, 3).join("/")
+        : this.#returnTo,
+    );
   }
 
   #showRoute() {
     const dialog = this.#get("dialog");
-    if (!this.#auth || this.#route === "/") {
-      if (dialog.open) {
-        dialog.close();
-        const id = this.#opener?.dataset.item;
-        const destination = id ? this.#link(id) : this.#opener;
-        (destination?.isConnected ? destination : this.#get("search")).focus({
-          preventScroll: true,
-        });
-        this.#opener = null;
+    const machines = this.#route.startsWith("/machines");
+    const behind =
+      machines ||
+      (this.#route.startsWith("/item/") &&
+        this.#returnTo.startsWith("/machines"));
+    const route = machines ? this.#route : this.#returnTo;
+    this.#get("inventory").hidden = !this.#auth || behind;
+    this.#get("machines").hidden = !this.#auth || !behind;
+    this.#get("add").hidden =
+      !this.#auth || behind || this.#role !== "operator";
+    this.#views.setActive(behind ? "/machines" : "/");
+    const [, , machineId, slotId] = route.split("/");
+    if (this.#auth && behind)
+      renderMachines(
+        this.#get("machines"),
+        this.#fleet,
+        this.#items,
+        route,
+        this.#nav,
+        this.#role === "operator",
+      );
+    if (!this.#auth || this.#route === "/" || (machines && !slotId)) {
+      const wasOpen = dialog.open;
+      if (wasOpen) dialog.close();
+      if (wasOpen || machines) {
+        const target = this.#opener?.id
+          ? this.#get(this.#opener.id)
+          : this.#opener;
+        if (target?.isConnected && !target.closest("[hidden]"))
+          target.focus({ preventScroll: true });
+        else if (wasOpen)
+          (behind ? this.#get("all-machines") : this.#get("search"))?.focus({
+            preventScroll: true,
+          });
       }
+      this.#opener = null;
+      return;
+    }
+    if (machines) {
+      const machine = this.#fleet.machines.find((m) => m.id === machineId);
+      if (
+        machine &&
+        slotId === "pair" &&
+        !machine.tools &&
+        this.#role === "operator" &&
+        this.#fleet.status === "current"
+      )
+        return this.#pair(machine, null);
+      const slot =
+        machine &&
+        slotsFor(machine, this.#items).slots.find((s) => s.slot === slotId);
+      if (!slot)
+        this.#show("Slot unavailable").append(
+          el("p", "muted", "Refresh the machine to see the latest tool table."),
+        );
+      else this.#slot(machine, slot);
       return;
     }
     if (this.#route === "/new") {
@@ -682,21 +808,229 @@ class ShopPanel extends HTMLElement {
     return body;
   }
 
+  #slot(machine, slot) {
+    const body = this.#show(join(machine.name, slot.slot));
+    body.append(
+      el(
+        "p",
+        "secondary",
+        join(
+          locationText(machine, slot.report),
+          slot.report?.tool_type ? "Haas type: " + slot.report.tool_type : "",
+        ),
+      ),
+    );
+    if (slot.review)
+      body.append(
+        el(
+          "p",
+          "warning",
+          slot.was
+            ? "Haas previously reported " +
+                slot.was +
+                ". Check the physical pairing."
+            : "Haas no longer reports this tool number. Check the physical pairing.",
+        ),
+      );
+    const preview = el("div", "kit-preview illustration");
+    preview.append(assembly(slot));
+    body.append(preview, el("p", "eyebrow", "Schematic · Not to scale"));
+    const parts = el("dl", "kit-detail-list");
+    for (const [key, name] of [
+      ["holder", "01  Holder"],
+      ["cutter", "02  Cutter"],
+    ]) {
+      const item = slot[key];
+      const line = el("div");
+      const detail = el("dd");
+      if (item) {
+        const a = link(this.#nav, "/item/" + item.id, "part", "part-" + key);
+        a.textContent = item.product.name;
+        detail.append(a);
+        const g = item.product.geometry;
+        const spec = join(
+          item.product.part_number,
+          g.verified && g.diameter_mm ? "Ø " + g.diameter_mm + " mm" : "",
+          g.verified && g.flutes ? g.flutes + " flutes" : "",
+          g.verified ? g.interface : "",
+        );
+        if (spec) detail.append(el("span", "equipment-card-meta", spec));
+      } else detail.append(el("span", "muted", "Not paired"));
+      line.append(el("dt", null, name), detail);
+      parts.append(line);
+    }
+    body.append(parts);
+    if (this.#role !== "operator") return;
+    const actions = el("div", "actions");
+    if (
+      this.#fleet.status === "current" &&
+      !slot.review &&
+      (!slot.holder || !slot.cutter) &&
+      (slot.report || !machine.tools)
+    )
+      actions.append(
+        button("Pair inventory", () => this.#pair(machine, slot), ""),
+      );
+    if (slot.cutter) {
+      const index = slot.cutter.mounts.findIndex(
+        (p) => p.machine_id === machine.id && p.slot === slot.slot,
+      );
+      actions.append(
+        button(
+          "Report broken",
+          () => this.#action(slot.cutter, "break", null, String(index)),
+          "report",
+        ),
+      );
+    }
+    if (actions.childElementCount) body.append(actions);
+  }
+
+  #physicalSlot(parent) {
+    input(parent, "slot", "Tool number", null, {
+      hint: "e.g. T7",
+      required: true,
+      full: true,
+      pattern: "[Tt]?0*[1-9][0-9]*",
+      max: 11,
+    });
+    parent.append(
+      el(
+        "p",
+        "muted wide",
+        "No live tool table. Confirm the tool number at the machine.",
+      ),
+    );
+  }
+
+  #pair(machine, slot) {
+    let selected;
+    const back = () => (slot ? this.#slot(machine, slot) : this.#dismiss());
+    const form = this.#sheet("Pair inventory", "Pair", back, (values) => {
+      if (!selected) return null;
+      const position = slot?.slot ?? values.slot;
+      return {
+        path: "inventory/" + selected.id + "/events",
+        revision: selected.revision,
+        body: {
+          change: {
+            action: "install",
+            mount: { machine_id: machine.id, slot: position },
+          },
+        },
+        notice: "Paired with " + join(machine.name, position) + ".",
+      };
+    });
+    form.append(el("strong", "wide", join(machine.name, slot?.slot)));
+    if (!slot) this.#physicalSlot(form);
+    const picker = el("div", "wide");
+    const field = input(picker, "query", "Find inventory", null, {
+      type: "search",
+      hint: "Tool, holder, or part number",
+    });
+    field.autocomplete = "off";
+    const results = el("div");
+    results.id = "parts";
+    results.dataset.pickerResults = "";
+    const note = el("p", "muted");
+    note.dataset.pickerStatus = "";
+    picker.append(results, note);
+    const selection = el("div", "wide");
+    const submit = this.#get("bottom").querySelector('button[type="submit"]');
+    submit.disabled = true;
+    const candidates = this.#items.filter((item) => {
+      const key = role(item.product.kind);
+      return (
+        !item.stock.retired &&
+        item.stock.available &&
+        ["cutter", "holder"].includes(key) &&
+        !slot?.[key]
+      );
+    });
+    if (!candidates.length) {
+      form.append(
+        el(
+          "p",
+          "muted wide",
+          "No available stock for this slot. Add or count a matching item in Inventory.",
+        ),
+      );
+      return;
+    }
+    const clear = () => {
+      selected = null;
+      selection.replaceChildren();
+      submit.disabled = true;
+    };
+    field.addEventListener("input", clear);
+    createSearchPicker(picker, {
+      label: "Available inventory",
+      search: (query) =>
+        candidates
+          .filter((item) => matches(item, query.toLocaleLowerCase()))
+          .slice(0, 50)
+          .map((item) => ({
+            id: item.id,
+            label: item.product.name,
+            description: join(
+              item.product.part_number,
+              item.stock.details.location,
+              item.stock.available + " available",
+              item.id,
+            ),
+          })),
+      onSelect: (option) => {
+        selected = candidates.find((item) => item.id === option.id);
+        if (!selected) return;
+        const preview = el("div", "kit-preview illustration");
+        preview.append(
+          assembly({
+            ...slot,
+            slot: slot?.slot ?? "Preview",
+            [role(selected.product.kind)]: selected,
+          }),
+        );
+        selection.replaceChildren(
+          el("strong", null, selected.product.name),
+          el(
+            "p",
+            "muted",
+            join(
+              selected.stock.details.location,
+              selected.id,
+              selected.stock.available + " available",
+            ),
+          ),
+          preview,
+          el("p", "eyebrow", "Preview only · Confirm the physical assembly."),
+        );
+        submit.disabled = false;
+      },
+    });
+    form.append(picker, selection);
+    if (slot) field.focus();
+  }
+
   #details(item) {
     const { product: p, stock: s, mounts } = item;
     const body = this.#show(p.name);
     const writable = this.#role === "operator";
     body.append(el("p", "secondary", label(item)));
-    const counts = el("div", "counts");
+    const counts = el("div", "kit-inline-metrics");
+    const metrics = [];
     for (const [name, amount] of [
       ["Available", s.available],
       ["Mounted", mounts.length],
       ["Broken", s.broken],
     ]) {
-      const stat = el("div", name === "Broken" && amount ? "alarm" : "");
-      stat.append(el("strong", null, String(amount)), el("span", null, name));
-      counts.append(stat);
+      metrics.push({
+        id: name,
+        label: name.toLowerCase(),
+        value: name === "Available" && s.needs_count && !amount ? "?" : amount,
+        tone: name === "Broken" && amount ? "danger" : "neutral",
+      });
     }
+    createMetricGroup(counts).update(metrics);
     body.append(counts);
     if (s.retired) body.append(createStatusBadge("Retired"));
     if (s.needs_count) {
@@ -723,7 +1057,13 @@ class ShopPanel extends HTMLElement {
         if (s.available || mounts.length)
           controls.append(action("Report broken", "break", "report"));
         if (s.broken) controls.append(action("Repair", "repair"));
-        if (!s.needs_count) controls.append(action("Count", "count"));
+        if (
+          s.available &&
+          role(p.kind) &&
+          this.#fleet.status === "current" &&
+          this.#fleet.machines.length
+        )
+          controls.append(action("Pair to machine", "install", "quiet"));
       }
       body.append(controls);
     }
@@ -731,39 +1071,37 @@ class ShopPanel extends HTMLElement {
       ["Location", s.details.location || "Not set"],
       ["Serial number", s.details.serial],
       ["Minimum spares", s.details.minimum],
-      ["In use", join(...mounts.map(place))],
       ["Inventory ID", item.id],
     ]);
     body.append(details);
-    if (p.kind === "machine") {
-      const placed = this.#items
-        .flatMap((tool) =>
-          tool.mounts
-            .filter((m) => m.machine_id === item.id)
-            .map((m) => ({ tool, slot: m.slot })),
-        )
-        .sort((a, b) =>
-          a.slot.localeCompare(b.slot, undefined, { numeric: true }),
+    for (const mount of mounts) {
+      const machine = this.#fleet.machines.find(
+        (m) => m.id === mount.machine_id,
+      );
+      if (!machine) {
+        body.append(
+          el("p", "muted", place(mount) + " · Not listed in Haas Stats"),
         );
-      body.append(el("h3", null, "Installed tools"));
-      if (!placed.length)
-        body.append(el("p", "secondary", "No confirmed placements."));
-      for (const { tool, slot } of placed) {
-        const link = el("a", "placement", slot + " · " + tool.product.name);
-        link.href = this.#nav.url("/item/" + tool.id).href;
-        link.onclick = (event) => {
-          if (isPlainNavigationClick(event)) {
-            event.preventDefault();
-            this.#nav.go("/item/" + tool.id, { replace: true });
-          }
-        };
-        body.append(link);
+        continue;
       }
+      const route =
+        "/machines/" +
+        machine.id +
+        (role(p.kind) === "fixture" ? "" : "/" + mount.slot);
+      const a = link(
+        this.#nav,
+        route,
+        "placement",
+        "mounted-" + machine.id + "-" + mount.slot,
+      );
+      a.textContent = "View " + machine.name + " · " + mount.slot;
+      body.append(a);
     }
     if (writable && !s.retired) {
-      const actions = el("div", "actions more");
-      if (s.available && !["other", "machine", "consumable"].includes(p.kind))
-        actions.append(action("Install", "install"));
+      const more = el("details", "kit-disclosure");
+      more.append(el("summary", null, "More actions"));
+      const actions = el("div", "actions");
+      if (!s.needs_count) actions.append(action("Count", "count"));
       if (mounts.length) actions.append(action("Remove", "remove"));
       actions.append(
         action("Edit stock", "update"),
@@ -776,9 +1114,10 @@ class ShopPanel extends HTMLElement {
           : action("Request reorder", "reorder"),
       );
       if (!mounts.length) actions.append(action("Retire", "retire"));
-      body.append(actions);
+      more.append(actions);
+      body.append(more);
     }
-    const spec = el("details", "section");
+    const spec = el("details", "kit-disclosure");
     spec.append(el("summary", null, "Specifications"));
     if (p.description) spec.append(el("p", null, p.description));
     const dimensions = Object.entries(measurements)
@@ -806,7 +1145,7 @@ class ShopPanel extends HTMLElement {
     if (writable && !s.retired)
       spec.append(button("Edit product", () => this.#editProduct(item)));
     body.append(spec);
-    const tag = el("details", "section");
+    const tag = el("details", "kit-disclosure");
     tag.append(el("summary", null, "Link and label"));
     const url = this.#nav.url("/item/" + item.id).href;
     const permalink = el("a", "external", "Open item link");
@@ -876,7 +1215,7 @@ class ShopPanel extends HTMLElement {
           button("Undo last change", () => this.#action(item, "undo", latest)),
         );
       }
-      const ledger = el("ol");
+      const ledger = el("ol", "kit-activity-feed");
       function show(n) {
         ledger.replaceChildren();
         for (const event of recent.slice(0, n)) {
@@ -960,6 +1299,7 @@ class ShopPanel extends HTMLElement {
         ]),
       );
       const request = onSave(fields);
+      if (!request) return;
       const fingerprint = JSON.stringify(request);
       if (!intent || intent.fingerprint !== fingerprint)
         intent = { fingerprint, key: uid() };
@@ -1075,7 +1415,7 @@ class ShopPanel extends HTMLElement {
       el(
         "p",
         "secondary wide",
-        "Use a matching machine ID from Haas Stats to keep placements easy to find. One record per machine or serialized unit.",
+        "Use a separate record for each serialized unit.",
       ),
     );
     form.elements.namedItem("name").focus();
@@ -1159,7 +1499,7 @@ class ShopPanel extends HTMLElement {
       });
   }
 
-  #action(item, action, latest) {
+  #action(item, action, latest, selectedPosition = null) {
     const { stock: s, mounts } = item;
     const [title, save, detail, notice] = {
       break: [
@@ -1193,8 +1533,8 @@ class ShopPanel extends HTMLElement {
         "Discard recorded.",
       ],
       install: [
-        "Install tool",
-        "Install",
+        "Pair to machine",
+        "Pair",
         "Record a physical placement. No commands are sent to the machine.",
         "Placement saved.",
       ],
@@ -1246,14 +1586,17 @@ class ShopPanel extends HTMLElement {
     const form = this.#sheet(
       title,
       save,
-      () => this.#details(item),
+      () => (selectedPosition ? this.#showRoute() : this.#details(item)),
       (values) => {
         const change = { action };
         if (["break", "remove"].includes(action))
           change.mount =
             values.position === "spare"
               ? null
-              : mounts[Number(values.position)];
+              : {
+                  machine_id: mounts[Number(values.position)].machine_id,
+                  slot: mounts[Number(values.position)].slot,
+                };
         if (action === "install")
           change.mount = { machine_id: values.machine, slot: values.slot };
         if (["receive", "count"].includes(action))
@@ -1293,30 +1636,55 @@ class ShopPanel extends HTMLElement {
       );
     }
     if (action === "install") {
-      const machines = this.#items.filter(
-        (i) =>
-          i.product.kind === "machine" &&
-          !i.stock.retired &&
-          i.stock.available === 1,
-      );
-      const choices = Object.fromEntries(
-        machines.map((i) => [i.id, join(i.product.name, i.id)]),
-      );
-      input(form, "machine", "Machine", "", {
+      const machines = this.#fleet.machines;
+      const selector = input(form, "machine", "Machine", "", {
         choices: {
-          "": machines.length ? "Select a machine" : "Add a machine first",
-          ...choices,
+          "": "Select a machine",
+          ...Object.fromEntries(
+            machines.map((m) => [m.id, join(m.name, m.model)]),
+          ),
         },
-        required: true,
-        full: true,
-      });
-      input(form, "slot", "Slot", null, {
-        hint: "e.g. T04",
         full: true,
         required: true,
-        max: 96,
-        pattern: "[a-zA-Z0-9_\\-]{1,96}",
       });
+      const area = el("div", "wide");
+      form.append(area);
+      selector.onchange = () => {
+        area.replaceChildren();
+        const machine = machines.find((m) => m.id === selector.value);
+        if (!machine) return;
+        if (role(item.product.kind) === "fixture") {
+          input(area, "slot", "Table position", null, {
+            required: true,
+            max: 96,
+            hint: "e.g. TABLE-A",
+            pattern: "[a-zA-Z0-9_\\-]{1,96}",
+          });
+          return;
+        }
+        if (machine.tools) {
+          const slots = slotsFor(machine, this.#items).slots.filter(
+            (slot) =>
+              slot.report && !slot.review && !slot[role(item.product.kind)],
+          );
+          input(area, "slot", "Tool number", "", {
+            choices: {
+              "": slots.length ? "Select a slot" : "No open slots",
+              ...Object.fromEntries(
+                slots.map((slot) => [
+                  slot.slot,
+                  join(
+                    slot.slot,
+                    locationText(machine, slot.report),
+                    slot.report.tool_type,
+                  ),
+                ]),
+              ),
+            },
+            required: true,
+          });
+        } else this.#physicalSlot(area);
+      };
     }
     if (action === "remove" || action === "break") {
       const positions = Object.fromEntries(
@@ -1329,7 +1697,8 @@ class ShopPanel extends HTMLElement {
           s.available + " available",
         );
       const selected =
-        Object.keys(positions).length === 1 ? Object.keys(positions)[0] : "";
+        selectedPosition ??
+        (Object.keys(positions).length === 1 ? Object.keys(positions)[0] : "");
       input(form, "position", "Which piece?", selected, {
         choices: { "": "Select a piece", ...positions },
         required: true,
