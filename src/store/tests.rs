@@ -451,11 +451,6 @@ async fn query_plans_on_representative_inventory() {
             "sqlite_autoindex_ramp_sources",
         ),
         (
-            "attachment",
-            provenance::RECEIPT_ROWS,
-            "ramp_receipt_identity",
-        ),
-        (
             "reordered",
             provenance::SAME_RECEIPT,
             "ramp_receipt_identity",
@@ -503,6 +498,13 @@ async fn query_plans_on_representative_inventory() {
             .join(" | ");
         println!("{name}: {plan}");
         assert!(plan.contains(expected), "{name}: {plan}");
+        if sql == provenance::SAME_PURCHASE {
+            assert!(plan.contains("ramp_receipt_identity"), "{plan}");
+            assert!(
+                !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+                "{plan}"
+            );
+        }
         if sql == FIND_LINE {
             assert!(plan.contains("sqlite_autoindex_ramp_sources"));
         }

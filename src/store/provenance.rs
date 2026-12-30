@@ -12,13 +12,14 @@ use crate::{
 
 pub(super) const ATTACH_PURCHASE: &str =
     "UPDATE ramp_sources SET purchase_key=? WHERE source_key=? AND purchase_key IS NULL";
-pub(super) const RECEIPT_ROWS: &str =
-    "SELECT line_key,scan_key FROM ramp_sources WHERE receipt_key=?";
 pub(super) const SAME_RECEIPT: &str =
     "SELECT source_key FROM ramp_sources WHERE receipt_key=? AND line_key=? LIMIT 1";
+// Use every attachment containing this line. Selecting one by its opaque
+// source key can hide a change to the original behind an unchanged alias.
 pub(super) const SAME_PURCHASE: &str =
-    "SELECT min(source_key) FROM ramp_sources WHERE purchase_key=? AND line_key=?
-     GROUP BY original_key,scan_key LIMIT 2";
+    "SELECT m.original_key, r.receipt_key, r.line_key, r.scan_key
+     FROM ramp_sources AS m JOIN ramp_sources AS r ON r.receipt_key=m.receipt_key
+     WHERE m.purchase_key=? AND m.line_key=?";
 pub(super) const OTHER_ATTACHMENT: &str =
     "SELECT source_key FROM ramp_sources WHERE purchase_key=? AND receipt_key<>? LIMIT 1";
 pub(super) const SAVE_SOURCE: &str =
@@ -105,6 +106,14 @@ pub(super) fn receipt_order(lines: &[RampLine]) -> Vec<(usize, &RampLine)> {
     ordered
 }
 
+#[derive(FromRow)]
+struct Observation {
+    original_key: String,
+    receipt_key: String,
+    line_key: String,
+    scan_key: String,
+}
+
 /// A shared line is not proof of a second scan. Compare all supplied tool
 /// observations on an attachment, preserving multiplicity but not OCR order.
 pub(super) struct Attachments<'a>(BTreeMap<&'a str, Vec<(&'a str, &'a str)>>);
@@ -125,32 +134,22 @@ impl<'a> Attachments<'a> {
         batch
     }
 
-    async fn matches(
-        &self,
-        db: &mut SqliteConnection,
-        source: &Source,
-        prior: &Entry,
-    ) -> Result<bool, Error> {
+    fn matches(&self, source: &Source, stored: &[Observation]) -> bool {
         let Some(rows) = self.0.get(source.receipt_key.as_str()) else {
-            return Ok(false);
+            return false;
         };
-        let Some(original) = prior.receipt_key.as_deref() else {
-            return Ok(false);
-        };
-        // A rescanned original may have gained lines not in the ledger yet.
-        // An old subset cannot prove this is a copy of today's whole order.
-        if self.0.get(original).is_some_and(|now| now != rows) {
-            return Ok(false);
+        let mut receipts: BTreeMap<&str, Vec<_>> = BTreeMap::new();
+        for entry in stored {
+            receipts
+                .entry(&entry.receipt_key)
+                .or_default()
+                .push((entry.line_key.as_str(), entry.scan_key.as_str()));
         }
-        let mut stored = sqlx::query_as::<_, (String, String)>(RECEIPT_ROWS)
-            .bind(original)
-            .fetch_all(db)
-            .await?;
-        stored.sort_unstable();
-        Ok(stored
-            .iter()
-            .map(|(a, b)| (a.as_str(), b.as_str()))
-            .eq(rows.iter().copied()))
+        // An earlier upload may have gained lines not in the ledger yet.
+        receipts.into_iter().all(|(receipt, mut prior)| {
+            prior.sort_unstable();
+            &prior == rows && self.0.get(receipt).is_none_or(|now| now == rows)
+        })
     }
 }
 
@@ -240,17 +239,16 @@ async fn prior(
     if matches!(resolution, Some(Resolution::Distinct)) {
         return Ok(None);
     }
-    let ids = sqlx::query_scalar::<_, String>(SAME_PURCHASE)
+    let peers = sqlx::query_as::<_, Observation>(SAME_PURCHASE)
         .bind(purchase)
         .bind(&source.line_key)
         .fetch_all(&mut *db)
         .await?;
-    if let Some(id) = ids.first() {
-        let entry = existing(db, id).await?;
-        let exact = ids.len() == 1
-            && entry.scan_key.as_ref() == Some(&source.scan_key)
+    if let Some(first) = peers.first() {
+        let entry = existing(db, &first.original_key).await?;
+        let exact = peers.iter().all(|p| p.original_key == first.original_key)
             && reviewed.is_none_or(|l| l.item_id.is_none() && l.scan_key() == source.scan_key)
-            && attachments.matches(db, source, &entry).await?;
+            && attachments.matches(source, &peers);
         return Ok(Some(Prior::new(entry, exact)));
     }
     // A new attachment on a known payment could be a different delivery, or

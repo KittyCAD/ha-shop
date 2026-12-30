@@ -842,3 +842,34 @@ async fn payment_spanning_check_limit_is_kept_for_review_as_a_whole() {
     );
     server.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn known_alias_cannot_hide_a_change_to_the_original() {
+    for (a, b) in [("first", "copy"), ("copy", "first")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, url) = operator(&dir).await;
+        let bit = json!({"item_name":"Stub drill","quantity":3});
+        let vise = json!({"item_name":"Vise","quantity":1});
+        for id in [a, b] {
+            apply_batch(&url, id, &scanned(&receipt(id, "one", json!([bit]))));
+        }
+        let batch = serde_json::to_vec(&json!({"data":[{"receipts":[
+            {"receipt_uuid":a,"transaction_uuid":"one","structured_data":{"line_items":[bit,vise]}},
+            {"receipt_uuid":b,"transaction_uuid":"one","structured_data":{"line_items":[bit]}},
+            {"receipt_uuid":"third","transaction_uuid":"one","structured_data":{"line_items":[bit]}}
+        ]}]}))
+        .unwrap();
+        let pending = invoke(
+            &url,
+            &["ramp", "scan", "--new-only", "--input", "-"],
+            &batch,
+        );
+        assert_eq!(
+            pending["lines"].as_array().unwrap().len(),
+            2,
+            "original {a}"
+        );
+        assert_eq!(invoke(&url, &["list"], b"")["cursor"], 1);
+        server.close().await.unwrap();
+    }
+}
