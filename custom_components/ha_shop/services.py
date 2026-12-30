@@ -1,5 +1,6 @@
 """Native HA action for reporting one broken piece from a dashboard."""
 
+import hashlib
 import json
 
 import probatio as vol
@@ -48,6 +49,10 @@ def register(hass: HomeAssistant) -> None:
         }
         revision = call.data.get("revision")
         path = f"/v1/inventory/{call.data['item_id']}"
+        # One HA script can use a single context for several pieces. Retries
+        # of the same piece still share a key, even after a revision change.
+        identity = (call.context.id, call.data["item_id"], machine, slot)
+        operation = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         try:
             if revision is None:
                 current = await coordinator.client.request(
@@ -63,7 +68,7 @@ def register(hass: HomeAssistant) -> None:
                 path + "/events",
                 principal=user.id,
                 revision=etag,
-                key=call.context.id,
+                key=operation,
                 body=json.dumps(payload).encode(),
             )
         except ShopError:

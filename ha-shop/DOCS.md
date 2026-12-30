@@ -101,7 +101,9 @@ data:
   note: Chipped cutting edge
 ```
 
-Omit both placement fields for a spare. The action checks the authenticated
+If the tool is on a machine without a known position, supply the machine
+and `unslotted: true` instead of a slot. Omit both placement fields for a
+spare. The action checks the authenticated
 HA user's control permission, not a name supplied in the request. No action
 writes to a machine or places a purchase order.
 

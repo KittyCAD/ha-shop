@@ -425,12 +425,13 @@ async def test_read_only_haas_feed_and_broken_slot(
     await entry.runtime_data.async_refresh()
     fleet = await (await client.get(f"{PREFIX}/machines")).json()
     assert fleet["status"] == "unavailable" and fleet["machines"][0]["tools"] is None
+    context = Context(user_id=user.id)
     await hass.services.async_call(
         DOMAIN,
         "report_broken",
         {"item_id": "bit", **position},
         blocking=True,
-        context=Context(user_id=user.id),
+        context=context,
     )
     bit = await (await client.get(f"{PREFIX}/inventory/bit")).json()
     assert (
@@ -444,8 +445,38 @@ async def test_read_only_haas_feed_and_broken_slot(
         "report_broken",
         {"item_id": "bit", "machine_id": "mill", "unslotted": True},
         blocking=True,
-        context=Context(user_id=user.id),
+        context=context,
     )
     bit = await (await client.get(f"{PREFIX}/inventory/bit")).json()
     assert bit["unslotted"] == []
     assert bit["stock"]["available"] == 1 and bit["stock"]["broken"] == 2
+
+
+async def test_script_can_break_different_pieces_in_one_ha_context(
+    hass: HomeAssistant,
+    entry: ShopEntry,
+    hass_client: ClientSessionGenerator,
+    local_auth: AuthProvider,
+) -> None:
+    user, token = await identity(hass, GROUP_ID_USER)
+    client = await hass_client(token)
+    context = Context(user_id=user.id)
+    for item in ["one", "two"]:
+        assert (
+            await client.post(
+                f"{PREFIX}/inventory",
+                json={**DRILL, "id": item},
+                headers={"Idempotency-Key": item},
+            )
+        ).status == 200
+        for _ in range(2):
+            await hass.services.async_call(
+                DOMAIN,
+                "report_broken",
+                {"item_id": item, "revision": 1},
+                blocking=True,
+                context=context,
+            )
+        saved = await (await client.get(f"{PREFIX}/inventory/{item}")).json()
+        assert saved["stock"]["broken"] == 1
+        assert saved["stock"]["available"] == 1
