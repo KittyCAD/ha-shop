@@ -41,6 +41,7 @@ fn change(action: Action) -> RecordEvent {
     RecordEvent {
         change: action,
         note: None,
+        expected_tool: None,
     }
 }
 async fn act(store: &Store, item: &Item, key: &str, action: Action) -> Result<Item, Error> {
@@ -113,7 +114,7 @@ async fn break_in_spindle_preserves_holder_and_spares_even_when_another_machine_
     ));
     assert_eq!(drill.mounts[1].paired_type.as_deref(), Some("drill"));
     let failure = Action::Break {
-        mount: Some(position("mill", "T07")),
+        mount: Some(position("mill", "T07").into()),
     };
     let changed = act(&store, &drill, "failure", failure.clone())
         .await
@@ -150,7 +151,7 @@ async fn break_in_spindle_preserves_holder_and_spares_even_when_another_machine_
         &replacement,
         "out",
         Action::Remove {
-            mount: position("mill", "T07"),
+            mount: position("mill", "T07").into(),
         },
     )
     .await
@@ -427,6 +428,7 @@ async fn query_plans_on_representative_inventory() {
         INSERT INTO inventory SELECT 'a'||id,id,1,json_object('available',4) FROM products;
         INSERT INTO inventory SELECT 'b'||id,id,1,json_object('available',2) FROM products;
         INSERT INTO mounts SELECT 'ap'||(1+rowid%10),'T'||rowid,'cutter', 'bp'||rowid,'drill' FROM products WHERE rowid<=300;
+        INSERT INTO unslotted SELECT 'ap'||(1+rowid%10),'ap'||rowid FROM products WHERE rowid<=100;
         WITH RECURSIVE history(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<10)
           INSERT INTO events(item_id,actor,action,snapshot) SELECT i.id,'test','received',i.state FROM inventory i, history;
         INSERT INTO ramp_lines SELECT 'line'||id,'v',id FROM inventory;
@@ -443,6 +445,11 @@ async fn query_plans_on_representative_inventory() {
         ("global feed", FEED, "INTEGER PRIMARY KEY"),
         ("undo", LAST_TWO, "item_events"),
         ("receipt", FIND_LINE, "sqlite_autoindex_ramp_lines"),
+        (
+            "late charge",
+            provenance::ATTACH_PURCHASE,
+            "sqlite_autoindex_ramp_sources",
+        ),
         (
             "reordered",
             provenance::SAME_RECEIPT,
@@ -467,6 +474,9 @@ async fn query_plans_on_representative_inventory() {
         ("edit", EDIT_PRODUCT, "sqlite_autoindex_products"),
         ("update", UPDATE_STOCK, "sqlite_autoindex_inventory"),
         ("unmount", UNMOUNT, "PRIMARY KEY"),
+        ("locate later", ADD_UNSLOTTED, ""),
+        ("located", DELETE_UNSLOTTED, "PRIMARY KEY"),
+        ("serial", SAME_SERIAL, "product_stock"),
         ("health", READY, "SCAN inventory"),
         ("save", SAVE_REPLAY, ""),
         ("new product", ADD_PRODUCT, ""),
@@ -488,11 +498,25 @@ async fn query_plans_on_representative_inventory() {
             .join(" | ");
         println!("{name}: {plan}");
         assert!(plan.contains(expected), "{name}: {plan}");
+        if sql == provenance::SAME_PURCHASE {
+            assert!(plan.contains("ramp_receipt_identity"), "{plan}");
+            assert!(
+                !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+                "{plan}"
+            );
+        }
         if sql == FIND_LINE {
             assert!(plan.contains("sqlite_autoindex_ramp_sources"));
         }
         if [SINGLE, ALL, MOUNTED].contains(&sql) {
             assert!(plan.contains("mounted_items"));
+            assert!(plan.contains("unslotted_items"), "{plan}");
+            if sql == MOUNTED {
+                assert!(
+                    plan.contains("SEARCH unslotted USING PRIMARY KEY"),
+                    "{plan}"
+                );
+            }
             assert!(!plan.contains("TEMP B-TREE"), "{plan}");
         }
         if sql.starts_with("INSERT") {
@@ -553,7 +577,7 @@ async fn changing_tools_flags_pairs_without_moving_stock_and_deleted_machines_do
         &placed,
         "out",
         Action::Remove {
-            mount: position("mill", "t07"),
+            mount: position("mill", "t07").into(),
         },
     )
     .await
@@ -599,4 +623,314 @@ async fn bench_tools_and_sets_can_break_but_cannot_occupy_a_tool_number() {
     let mut mill = create(&store, "thread", Kind::ThreadMill, 1).await;
     mill.apply(&install("mill", "T2")).unwrap();
     assert_eq!(mill.mounts[0].slot, "T2");
+}
+
+#[tokio::test]
+async fn a_holder_does_not_inherit_the_last_cutters_type() {
+    let (_dir, store) = setup().await;
+    let report = |kind: &str| {
+        serde_json::from_value(serde_json::json!({"machines":[
+        {"id":"mill","name":"Mill","available":true,"tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+            "tools":[{"tool_id":"4","state":"active","pocket":0,"tool_type":kind}]}}
+    ]})).unwrap()
+    };
+    store
+        .directory()
+        .from_bridge(report("Drill"))
+        .await
+        .unwrap();
+    let holder = create(&store, "chuck", Kind::Holder, 1).await;
+    act(&store, &holder, "fixture", install("mill", "T4"))
+        .await
+        .unwrap();
+    store.directory().from_bridge(report("Tap")).await.unwrap();
+    assert!(store.tools("mill").await.unwrap().needs_review.is_empty());
+}
+
+#[tokio::test]
+async fn serial_numbers_cannot_be_recorded_twice_for_one_product() {
+    let (_dir, store) = setup().await;
+    let mut first = stock("chuck", Kind::Holder, 0);
+    first.details.serial = Some("\u{a0}ABC123".into());
+    store.create(write("one"), &first).await.unwrap();
+    first.id = "second".into();
+    first.details.serial = Some("ABC123".into());
+    assert!(matches!(
+        store.create(write("two"), &first).await,
+        Err(Conflict(_))
+    ));
+    let mut other = stock("other-model", Kind::Holder, 1);
+    other.details.serial = first.details.serial;
+    store.create(write("other"), &other).await.unwrap();
+    assert_eq!(store.summary().await.unwrap().records, 2);
+}
+
+fn already(machine: &str, slot: Option<&str>) -> Action {
+    Action::AlreadyInstalled {
+        mount: model::Location {
+            machine_id: machine.into(),
+            slot: slot.map(String::from),
+        },
+    }
+}
+
+#[tokio::test]
+async fn observations_are_durable_and_resolving_a_slot_is_atomic_and_reversible() {
+    let (dir, store) = setup().await;
+    let enroll = || {
+        serde_json::from_value(serde_json::json!({"machines":[
+            {"id":"mill","name":"Mill","available":false}
+        ]}))
+        .unwrap()
+    };
+    store.directory().from_bridge(enroll()).await.unwrap();
+    let drill = create(&store, "drill", Kind::Drill, 0).await;
+    for (key, action) in [
+        ("missing", already("missing", None)),
+        ("ghost", already("missing", Some("T4"))),
+        ("spare", install("mill", "T4")),
+        ("invalid", already("mill", Some("LEFT"))),
+    ] {
+        assert!(act(&store, &drill, key, action).await.is_err());
+    }
+    let seen = act(&store, &drill, "seen", already("mill", None))
+        .await
+        .unwrap();
+    assert_eq!(seen.mounted(), 1);
+    assert!(seen.mounts.is_empty());
+    assert_eq!(seen.stock, drill.stock);
+    assert!(seen.matches(&Filter {
+        search: Some("MILL".into()),
+        ..Filter::default()
+    }));
+    assert!(
+        act(&store, &seen, "twice", already("mill", None))
+            .await
+            .is_err()
+    );
+    assert!(
+        act(&store, &seen, "again", already("mill", Some("4")))
+            .await
+            .is_err()
+    );
+    assert!(act(&store, &seen, "retire", Action::Retire).await.is_err());
+    let mut changed = seen.product.clone();
+    changed.kind = Kind::HandTool;
+    assert!(
+        store
+            .revise(write("switch"), &seen.id, seen.revision, &changed)
+            .await
+            .is_err()
+    );
+    let other = create(&store, "other", Kind::EndMill, 0).await;
+    let occupied = act(&store, &other, "occupy", already("mill", Some("T04")))
+        .await
+        .unwrap();
+    let assign = |slot: &str| Action::AssignSlot {
+        mount: position("mill", slot),
+    };
+    assert!(matches!(
+        act(&store, &seen, "clash", assign("4")).await,
+        Err(Conflict(_))
+    ));
+    assert_eq!(store.get("drill").await.unwrap(), seen);
+    let assigned = act(&store, &seen, "assign", assign("5")).await.unwrap();
+    assert_eq!(assigned.stock, seen.stock);
+    let last = store.snapshot(&Filter::default()).await.unwrap().cursor;
+    store.close().await;
+    let reopened = Store::open(&dir.path().join("shop.db")).await.unwrap();
+    reopened.directory().from_bridge(enroll()).await.unwrap();
+    let undone = act(
+        &reopened,
+        &assigned,
+        "undo",
+        Action::Undo { sequence: last },
+    )
+    .await
+    .unwrap();
+    assert_eq!(undone.unslotted, seen.unslotted);
+    assert_eq!(undone.stock, seen.stock);
+    assert!(undone.mounts.is_empty());
+    assert_eq!(
+        reopened.tools("mill").await.unwrap().paired,
+        vec![undone.clone(), occupied]
+    );
+    let unlocated = model::Location {
+        machine_id: "mill".into(),
+        slot: None,
+    };
+    let removed = act(
+        &reopened,
+        &undone,
+        "return",
+        Action::Remove {
+            mount: unlocated.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed.stock.available, 1);
+    let another = act(&reopened, &removed, "more", already("mill", None))
+        .await
+        .unwrap();
+    let chipped = act(
+        &reopened,
+        &another,
+        "chip",
+        Action::Break {
+            mount: Some(unlocated),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            chipped.stock.available,
+            chipped.stock.broken,
+            chipped.mounted()
+        ),
+        (1, 1, 0)
+    );
+}
+
+#[tokio::test]
+async fn initial_pairing_keeps_the_same_physical_limits_and_undo_is_not_a_return() {
+    let (_dir, store) = setup().await;
+    store
+        .directory()
+        .from_bridge(
+            serde_json::from_value(serde_json::json!({"machines":[
+                {"id":"mill","name":"Mill","available":false}
+            ]}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut record = stock("unit", Kind::Holder, 1);
+    record.details.serial = Some("A-1".into());
+    let unit = store.create(write("add"), &record).await.unwrap();
+    for (key, slot) in [("missing", None), ("position", Some("1"))] {
+        assert!(matches!(
+            act(&store, &unit, key, already("mill", slot)).await,
+            Err(Invalid(_))
+        ));
+    }
+    let installed = act(&store, &unit, "real", install("mill", "1"))
+        .await
+        .unwrap();
+    assert_eq!(installed.stock.available, 0);
+    let bit = create(&store, "bit", Kind::Drill, 0).await;
+    let seen = act(&store, &bit, "here", already("mill", Some("T01")))
+        .await
+        .unwrap();
+    assert_eq!(seen.stock, bit.stock);
+    assert!(matches!(
+        act(&store, &seen, "double", already("mill", Some("1"))).await,
+        Err(Conflict(_))
+    ));
+    let last = store.snapshot(&Filter::default()).await.unwrap().cursor;
+    let undone = act(&store, &seen, "undo", Action::Undo { sequence: last })
+        .await
+        .unwrap();
+    assert_eq!(undone.stock.available, 0);
+    assert_eq!(undone.mounted(), 0);
+    assert_eq!(store.tools("mill").await.unwrap().paired, vec![installed]);
+    let kit = create(&store, "kit", Kind::ToolSet, 0).await;
+    assert!(
+        act(&store, &kit, "nomount", already("mill", None))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn a_new_live_type_must_be_checked_against_an_offline_pairing() {
+    let (_dir, store) = setup().await;
+    let source = store.directory();
+    let report = |kind: &str, online: bool| {
+        serde_json::from_value(serde_json::json!({"machines":[{"id":"mill","name":"Example","available":online,"tools":{
+            "table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+            "tools":[{"tool_id":"7","pocket":3,"state":"in_pocket","tool_type":kind}]
+        }}]})).unwrap()
+    };
+    source.from_bridge(report("Drill", false)).await.unwrap();
+    let bit = create(&store, "bit", Kind::Drill, 2).await;
+    let placed = act(&store, &bit, "offline", install("mill", "T7"))
+        .await
+        .unwrap();
+    assert!(placed.mounts[0].paired_type.is_none());
+    source.from_bridge(report("Drill", true)).await.unwrap();
+    assert!(
+        store
+            .tools("mill")
+            .await
+            .unwrap()
+            .needs_review
+            .contains("T7")
+    );
+    let change = |kind: Option<&str>, slot: &str| -> RecordEvent {
+        serde_json::from_value(serde_json::json!({
+          "change":{"action":"confirm_slot","mount":{"machine_id":"mill","slot":slot}},
+          "expected_tool":{"tool_type":kind}
+        }))
+        .unwrap()
+    };
+    for event in [
+        change(None, "T7"),
+        change(Some("Tap"), "T7"),
+        change(Some("Drill"), "T8"),
+    ] {
+        assert!(
+            store
+                .record(write("check"), "bit", placed.revision, &event)
+                .await
+                .is_err()
+        );
+    }
+    let confirm = change(Some("Drill"), "T7");
+    source.from_bridge(report("Drill", false)).await.unwrap();
+    assert!(
+        store
+            .record(write("check"), "bit", placed.revision, &confirm)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.get("bit").await.unwrap(), placed);
+    source.from_bridge(report("Drill", true)).await.unwrap();
+    let checked = store
+        .record(write("check"), "bit", placed.revision, &confirm)
+        .await
+        .unwrap();
+    assert_eq!(checked.stock, placed.stock);
+    assert_eq!(checked.mounts.len(), 1);
+    assert_eq!(checked.mounts[0].paired_type.as_deref(), Some("Drill"));
+    assert!(store.tools("mill").await.unwrap().needs_review.is_empty());
+    assert!(
+        store
+            .record(write("again"), "bit", checked.revision, &confirm)
+            .await
+            .is_err()
+    );
+    source.from_bridge(report("Tap", true)).await.unwrap();
+    assert!(
+        store
+            .tools("mill")
+            .await
+            .unwrap()
+            .needs_review
+            .contains("T7")
+    );
+    let reverted = act(&store, &checked, "undo-check", Action::Undo { sequence: 3 })
+        .await
+        .unwrap();
+    assert_eq!(reverted.mounts, placed.mounts);
+    assert_eq!(reverted.stock, placed.stock);
+    assert!(
+        store
+            .tools("mill")
+            .await
+            .unwrap()
+            .needs_review
+            .contains("T7")
+    );
 }

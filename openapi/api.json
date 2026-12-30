@@ -100,7 +100,7 @@
               "mount": {
                 "allOf": [
                   {
-                    "$ref": "#/components/schemas/Mount"
+                    "$ref": "#/components/schemas/Location"
                   }
                 ],
                 "nullable": true
@@ -143,10 +143,71 @@
           },
           {
             "additionalProperties": false,
+            "description": "Move one counted spare to this position.",
             "properties": {
               "action": {
                 "enum": [
                   "install"
+                ],
+                "type": "string"
+              },
+              "mount": {
+                "$ref": "#/components/schemas/Mount"
+              }
+            },
+            "required": [
+              "action",
+              "mount"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Record one piece already on a machine. Does not change bin counts.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "already_installed"
+                ],
+                "type": "string"
+              },
+              "mount": {
+                "$ref": "#/components/schemas/Location"
+              }
+            },
+            "required": [
+              "action",
+              "mount"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Locate an existing machine-only observation. Does not add a second piece.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "assign_slot"
+                ],
+                "type": "string"
+              },
+              "mount": {
+                "$ref": "#/components/schemas/Mount"
+              }
+            },
+            "required": [
+              "action",
+              "mount"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Check a saved cutter against a newly reported type without moving stock.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "confirm_slot"
                 ],
                 "type": "string"
               },
@@ -170,7 +231,7 @@
                 "type": "string"
               },
               "mount": {
-                "$ref": "#/components/schemas/Mount"
+                "$ref": "#/components/schemas/Location"
               }
             },
             "required": [
@@ -470,6 +531,17 @@
         ],
         "type": "object"
       },
+      "ExpectedTool": {
+        "additionalProperties": false,
+        "properties": {
+          "tool_type": {
+            "description": "Null if the selected live row had no type.",
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Feed": {
         "enum": [
           "not_connected",
@@ -586,6 +658,15 @@
           },
           "stock": {
             "$ref": "#/components/schemas/Stock"
+          },
+          "unslotted": {
+            "default": [],
+            "description": "Confirmed in these machines, with no known position yet. One per machine.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
           }
         },
         "required": [
@@ -625,6 +706,23 @@
           "other"
         ],
         "type": "string"
+      },
+      "Location": {
+        "additionalProperties": false,
+        "description": "A piece physically seen in an enrolled machine. A missing slot refers to its one pending placement, never a wildcard or a spare.",
+        "properties": {
+          "machine_id": {
+            "type": "string"
+          },
+          "slot": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "machine_id"
+        ],
+        "type": "object"
       },
       "Machine": {
         "properties": {
@@ -939,6 +1037,15 @@
           "change": {
             "$ref": "#/components/schemas/Action"
           },
+          "expected_tool": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ExpectedTool"
+              }
+            ],
+            "description": "When pairing from a live table, require the same reported number and type. Pocket and spindle moves are immaterial. Omit for a physical observation.",
+            "nullable": true
+          },
           "note": {
             "nullable": true,
             "type": "string"
@@ -1232,7 +1339,7 @@
   "info": {
     "description": "Private shop inventory. Send a bearer token. Mutations require Idempotency-Key. Item mutations also require the quoted revision in If-Match. Preview Ramp intake before applying.",
     "title": "Shop inventory",
-    "version": "0.2.0"
+    "version": "0.3.0"
   },
   "openapi": "3.0.3",
   "paths": {

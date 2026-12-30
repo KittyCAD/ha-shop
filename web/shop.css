@@ -271,3 +271,18 @@ a.kit-ledger-row:not(:has(.kit-row-copy)) {
     padding-inline: 14px;
   }
 }
+
+/* Keep both explicit stock actions on one row and at least 44px tall. */
+.dialog-footer .pairing-actions {
+  flex-wrap: nowrap;
+  align-items: stretch;
+}
+@media (max-width: 389px) {
+  .dialog-footer .pairing-actions {
+    gap: var(--space-1);
+  }
+  .dialog-footer .pairing-actions button {
+    padding-inline: var(--space-1);
+    font-size: 0.875rem;
+  }
+}

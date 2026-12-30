@@ -1,4 +1,4 @@
-use std::{path::Path, time::Duration};
+use std::{collections::BTreeSet, path::Path, time::Duration};
 
 use serde::{Serialize, de::DeserializeOwned};
 use sqlx::{
@@ -29,6 +29,7 @@ struct ItemRow {
     spec: String,
     state: String,
     positions: String,
+    unslotted: String,
 }
 impl ItemRow {
     fn decode(self) -> Result<Item, Error> {
@@ -38,6 +39,7 @@ impl ItemRow {
             product: serde_json::from_str(&self.spec)?,
             stock: serde_json::from_str(&self.state)?,
             mounts: serde_json::from_str(&self.positions)?,
+            unslotted: serde_json::from_str(&self.unslotted)?,
         })
     }
 }
@@ -64,14 +66,20 @@ impl EventRow {
     }
 }
 
-const SINGLE: &str = "SELECT * FROM stock_view WHERE id=?";
-const ALL: &str = "SELECT * FROM stock_view ORDER BY id";
-const MOUNTED: &str = "SELECT * FROM stock_view WHERE id IN (SELECT item_id FROM mounts WHERE machine_id=?) ORDER BY id";
+const SINGLE: &str = "SELECT * FROM inventory_view WHERE id=?";
+const ALL: &str = "SELECT * FROM inventory_view ORDER BY id";
+const MOUNTED: &str = "SELECT * FROM inventory_view WHERE id IN (
+    SELECT item_id FROM mounts WHERE machine_id=?1 UNION ALL
+    SELECT item_id FROM unslotted WHERE machine_id=?1) ORDER BY id";
+const ADD_UNSLOTTED: &str = "INSERT INTO unslotted(machine_id,item_id) VALUES(?,?)";
+const DELETE_UNSLOTTED: &str = "DELETE FROM unslotted WHERE machine_id=? AND item_id=?";
+const SAME_SERIAL: &str = "SELECT json_extract(state,'$.details.serial') FROM inventory
+    WHERE product_id=? AND id<>? AND json_extract(state,'$.details.serial') IS NOT NULL";
 const HISTORY: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE item_id=? AND sequence>? ORDER BY sequence LIMIT ?";
 const FEED: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE sequence>? ORDER BY sequence LIMIT ?";
 const LAST_TWO: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE item_id=? ORDER BY sequence DESC LIMIT 2";
 const FIND_LINE: &str = "SELECT l.source_key,l.fingerprint,l.item_id,s.original_key,
-    s.receipt_key,s.line_index,s.line_key,s.scan_key
+    s.receipt_key,s.line_index,s.line_key,s.scan_key,s.purchase_key
     FROM ramp_lines l LEFT JOIN ramp_sources s ON s.source_key=l.source_key
     WHERE l.source_key=?";
 const REPLAY: &str = "SELECT fingerprint,response FROM operations WHERE actor=? AND key=?";
@@ -190,7 +198,7 @@ impl Store {
             version: VERSION.into(),
             records: rows.len(),
             available: rows.iter().map(|i| u64::from(i.stock.available)).sum(),
-            mounted: rows.iter().map(|i| i.mounts.len()).sum(),
+            mounted: rows.iter().map(Item::mounted).sum(),
             broken: rows.iter().map(|i| u64::from(i.stock.broken)).sum(),
             needs_count: rows.iter().filter(|i| i.stock.needs_count).count(),
             low_stock: rows
@@ -267,6 +275,7 @@ impl Store {
                 product: body.product.clone(),
                 revision: 1,
                 mounts: vec![],
+                unslotted: BTreeSet::new(),
                 stock: Stock {
                     details: body.details.clone(),
                     available: body.quantity,
@@ -296,7 +305,22 @@ impl Store {
             if item.revision != revision {
                 return Err(Revision);
             }
+            let serial = item.stock.details.serial.clone();
             let mounts = item.mounts.clone();
+            let unslotted = item.unslotted.clone();
+            if body.expected_tool.is_some()
+                && !matches!(
+                    &body.change,
+                    Action::Install { .. }
+                        | Action::AssignSlot { .. }
+                        | Action::ConfirmSlot { .. }
+                        | Action::AlreadyInstalled {
+                            mount: model::Location { slot: Some(_), .. }
+                        }
+                )
+            {
+                return Err(Invalid("a reported tool requires a numbered placement"));
+            }
             let action = if let Action::Undo { sequence } = &body.change {
                 let rows = sqlx::query_as::<_, EventRow>(LAST_TWO)
                     .bind(id)
@@ -315,13 +339,25 @@ impl Store {
                 let previous: Item = serde_json::from_str(&prior.snapshot)?;
                 item.stock = previous.stock;
                 item.mounts = previous.mounts;
+                item.unslotted = previous.unslotted;
                 "undo"
+            } else if let Action::ConfirmSlot { mount } = &body.change {
+                item.confirm_slot(mount, body.expected_tool.as_ref())?;
+                "slot_confirmed"
             } else {
                 item.apply(&body.change)?
             };
-            if item.mounts != mounts {
+            // An older deployment may have allowed duplicate serials. Never
+            // strand a broken piece or prevent a return while reconciling them.
+            if serial != item.stock.details.serial
+                || item.mounted() > mounts.len() + unslotted.len()
+            {
+                check_serial(db, &item).await?;
+            }
+            if item.mounts != mounts || item.unslotted != unslotted {
                 let fleet = self.directory().snapshot().await;
-                set_mounts(db, &mut item, &mounts, &fleet, action == "undo").await?;
+                set_unslotted(db, &item, &unslotted, &fleet).await?;
+                set_mounts(db, &mut item, &mounts, &fleet, body).await?;
             }
             update(db, &mut item).await?;
             log(db, &item, actor, action, body.note.as_deref()).await?;
@@ -355,7 +391,7 @@ impl Store {
                 .await?;
             if current.product.kind != spec.kind {
                 for stock_id in &ids {
-                    if !get(db, stock_id).await?.mounts.is_empty() {
+                    if get(db, stock_id).await?.mounted() > 0 {
                         return Err(Conflict("remove mounts before changing the category"));
                     }
                 }
@@ -429,8 +465,25 @@ async fn product(db: &mut SqliteConnection, id: &str) -> Result<Option<Product>,
         .await?;
     Ok(value.as_deref().map(serde_json::from_str).transpose()?)
 }
+async fn check_serial(db: &mut SqliteConnection, item: &Item) -> Result<(), Error> {
+    if let Some(serial) = &item.stock.details.serial
+        && sqlx::query_scalar::<_, String>(SAME_SERIAL)
+            .bind(&item.product.id)
+            .bind(&item.id)
+            .fetch_all(db)
+            .await?
+            .iter()
+            .any(|other| other.trim() == serial.trim())
+    {
+        return Err(Conflict(
+            "this serial number already belongs to the same product",
+        ));
+    }
+    Ok(())
+}
 async fn insert(db: &mut SqliteConnection, item: &Item) -> Result<(), Error> {
     item.validate()?;
+    check_serial(db, item).await?;
     let p = &item.product;
     if let Some(existing) = product(db, &p.id).await? {
         if existing != *p {
@@ -465,12 +518,36 @@ async fn update(db: &mut SqliteConnection, item: &mut Item) -> Result<(), Error>
         .await?;
     Ok(())
 }
+async fn set_unslotted(
+    db: &mut SqliteConnection,
+    item: &Item,
+    prior: &BTreeSet<String>,
+    fleet: &Fleet,
+) -> Result<(), Error> {
+    for id in prior.difference(&item.unslotted) {
+        sqlx::query(DELETE_UNSLOTTED)
+            .bind(id)
+            .bind(&item.id)
+            .execute(&mut *db)
+            .await?;
+    }
+    for id in item.unslotted.difference(prior) {
+        fleet.enrolled(id)?;
+        sqlx::query(ADD_UNSLOTTED)
+            .bind(id)
+            .bind(&item.id)
+            .execute(&mut *db)
+            .await
+            .map_err(conflict)?;
+    }
+    Ok(())
+}
 async fn set_mounts(
     db: &mut SqliteConnection,
     item: &mut Item,
     prior: &[model::Placement],
     fleet: &Fleet,
-    undo: bool,
+    event: &RecordEvent,
 ) -> Result<(), Error> {
     // Removing a broken cutter must still work if another copy is on an
     // unavailable machine. Only validate the positions that are being added.
@@ -492,8 +569,8 @@ async fn set_mounts(
     }
     for m in item.mounts.iter_mut().filter(|m| !prior.contains(m)) {
         let role = item.product.kind.role()?;
-        let current = fleet.placement_type(&m.position, role)?;
-        if !undo {
+        let current = fleet.placement_type(&m.position, role, event.expected_tool.as_ref())?;
+        if !matches!(event.change, Action::Undo { .. }) {
             m.paired_type = current;
         }
         sqlx::query(MOUNT)
@@ -536,9 +613,16 @@ async fn intake(
     }
     let mut lines = Vec::new();
     let mut versions = Vec::new();
-    for (index, line) in batch.lines.iter().enumerate() {
+    let attachments =
+        provenance::Attachments::new(batch.lines.iter().filter_map(|l| l.source.as_ref()));
+    // Resolve existing rows before considering new uploads. The order in
+    // which Ramp returns an original and a copy must not decide inventory.
+    for line in &batch.lines {
         line.validate()?;
-        if let Some(prior) = provenance::seen(db, index, line).await? {
+        provenance::attach_purchase(db, line).await?;
+    }
+    for (index, line) in provenance::receipt_order(&batch.lines) {
+        if let Some(prior) = provenance::seen(db, index, line, &attachments).await? {
             lines.push(prior);
             continue;
         }
@@ -581,6 +665,7 @@ async fn intake(
                 product: spec.clone(),
                 stock: Stock::default(),
                 mounts: vec![],
+                unslotted: BTreeSet::new(),
             }
         };
         if item.stock.retired
@@ -616,6 +701,7 @@ async fn intake(
             prior_source_key: None,
         });
     }
+    lines.sort_unstable_by_key(|proposal| proposal.index);
     let review = crate::digest(serde_json::to_vec(&(batch, &lines, versions))?);
     Ok(Preview { lines, review })
 }

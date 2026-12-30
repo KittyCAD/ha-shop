@@ -227,6 +227,12 @@ async def test_service_requires_a_person_and_honors_placement_and_revision(
         await report(Context())
     with pytest.raises(ServiceValidationError):
         await report(Context(user_id=user.id), machine_id="mill")
+    with pytest.raises(ServiceValidationError):
+        await report(Context(user_id=user.id), unslotted=True)
+    with pytest.raises(ServiceValidationError):
+        await report(
+            Context(user_id=user.id), machine_id="mill", slot="T4", unslotted=True
+        )
     await report(Context(user_id=user.id), note="Broken tip")
     with pytest.raises(ServiceValidationError):
         await report(Context(user_id=user.id), revision=1)
@@ -377,19 +383,100 @@ async def test_read_only_haas_feed_and_broken_slot(
     ).status == 200
     tools = await (await client.get(f"{PREFIX}/machines/mill/tools")).json()
     assert tools["paired"][0]["id"] == "bit"
+    batch = {
+        "lines": [
+            {
+                "source_key": "c" * 64,
+                "name": "Fixture collet",
+                "kind": "collet",
+                "quantity": 4,
+            }
+        ]
+    }
+    preview = await (await client.post(f"{PREFIX}/imports/preview", json=batch)).json()
+    intake = await client.post(
+        f"{PREFIX}/imports",
+        json={"batch": batch, "review": preview["review"]},
+        headers={"Idempotency-Key": "chuck"},
+    )
+    holder = (await intake.json())["lines"][0]["item_id"]
+    paired = await client.post(
+        f"{PREFIX}/inventory/{holder}/events",
+        json={
+            "change": {"action": "already_installed", "mount": position},
+            "expected_tool": {"tool_type": "drill"},
+        },
+        headers={"Idempotency-Key": "holder-on-mill", "If-Match": '"1"'},
+    )
+    assert paired.status == 200
+    confirmed = await paired.json()
+    assert confirmed["stock"]["available"] == 0 and confirmed["stock"]["needs_count"]
+    assert confirmed["stock"]["pending"] == 4
+    extra = await client.post(
+        f"{PREFIX}/inventory/bit/events",
+        json={
+            "change": {"action": "already_installed", "mount": {"machine_id": "mill"}}
+        },
+        headers={"Idempotency-Key": "extra-bit", "If-Match": '"2"'},
+    )
+    assert extra.status == 200
     await hass.async_block_till_done()
     runtime.last_update_success = False
     await entry.runtime_data.async_refresh()
     fleet = await (await client.get(f"{PREFIX}/machines")).json()
     assert fleet["status"] == "unavailable" and fleet["machines"][0]["tools"] is None
+    context = Context(user_id=user.id)
     await hass.services.async_call(
         DOMAIN,
         "report_broken",
         {"item_id": "bit", **position},
         blocking=True,
-        context=Context(user_id=user.id),
+        context=context,
     )
     bit = await (await client.get(f"{PREFIX}/inventory/bit")).json()
     assert (
         bit["mounts"] == [] and bit["stock"]["broken"] == bit["stock"]["available"] == 1
     )
+    still_mounted = await (await client.get(f"{PREFIX}/inventory/{holder}")).json()
+    assert still_mounted == confirmed
+    assert bit["unslotted"] == ["mill"]
+    await hass.services.async_call(
+        DOMAIN,
+        "report_broken",
+        {"item_id": "bit", "machine_id": "mill", "unslotted": True},
+        blocking=True,
+        context=context,
+    )
+    bit = await (await client.get(f"{PREFIX}/inventory/bit")).json()
+    assert bit["unslotted"] == []
+    assert bit["stock"]["available"] == 1 and bit["stock"]["broken"] == 2
+
+
+async def test_script_can_break_different_pieces_in_one_ha_context(
+    hass: HomeAssistant,
+    entry: ShopEntry,
+    hass_client: ClientSessionGenerator,
+    local_auth: AuthProvider,
+) -> None:
+    user, token = await identity(hass, GROUP_ID_USER)
+    client = await hass_client(token)
+    context = Context(user_id=user.id)
+    for item in ["one", "two"]:
+        assert (
+            await client.post(
+                f"{PREFIX}/inventory",
+                json={**DRILL, "id": item},
+                headers={"Idempotency-Key": item},
+            )
+        ).status == 200
+        for _ in range(2):
+            await hass.services.async_call(
+                DOMAIN,
+                "report_broken",
+                {"item_id": item, "revision": 1},
+                blocking=True,
+                context=context,
+            )
+        saved = await (await client.get(f"{PREFIX}/inventory/{item}")).json()
+        assert saved["stock"]["broken"] == 1
+        assert saved["stock"]["available"] == 1

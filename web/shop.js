@@ -12,7 +12,14 @@ import {
   setButtonIcon,
   setNotice,
 } from "./kit.js";
-import { assembly, partPreview, role, slotsFor } from "./assembly.js";
+import {
+  assembly,
+  canObserve,
+  partPreview,
+  positions,
+  role,
+  slotsFor,
+} from "./assembly.js";
 import {
   equipmentCard,
   link,
@@ -86,7 +93,7 @@ const low = ({ stock: s }) =>
   s.details.minimum != null && s.available < s.details.minimum;
 const filters = [
   ["all", "All", "neutral", () => true],
-  ["mounted", "In use", "info", (i) => i.mounts.length > 0],
+  ["mounted", "In use", "info", (i) => positions(i).length > 0],
   ["broken", "Broken", "danger", (i) => i.stock.broken > 0],
   ["count", "Needs count", "warning", (i) => i.stock.needs_count],
   ["low", "Low stock", "warning", low],
@@ -118,7 +125,10 @@ const historyLabels = {
   repaired: "Repaired",
   received: "Received",
   counted: "Count confirmed",
-  installed: "Installed",
+  installed: "Installed from spares",
+  already_installed: "Recorded as already installed",
+  slot_assigned: "Position confirmed",
+  slot_confirmed: "Cutter checked against Haas",
   removed: "Removed",
   discarded: "Discarded",
   moved: "Moved",
@@ -135,7 +145,7 @@ function label(item) {
   const { product: p } = item;
   return join(kinds[p.kind], p.manufacturer, p.part_number);
 }
-function matches(item, search) {
+function matches(item, search, machines) {
   const p = item.product;
   const values = [
     item.id,
@@ -145,13 +155,35 @@ function matches(item, search) {
     p.description,
     item.stock.details.location,
     item.stock.details.serial,
-    ...item.mounts.flatMap((m) => [m.machine_id, m.slot]),
+    ...positions(item).flatMap((m) => [m.machine_id, place(m, machines)]),
   ];
   const haystack = values.join(" ").toLocaleLowerCase();
   return search.split(/\s+/).every((word) => haystack.includes(word));
 }
-function place(m) {
-  return m.machine_id + " / " + m.slot;
+function reportedKind(report) {
+  const normalize = (text) => text?.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const type = normalize(report?.tool_type);
+  return Object.keys(kinds).find(
+    (kind) => role(kind) === "cutter" && normalize(kinds[kind]) === type,
+  );
+}
+
+function partDetails(item) {
+  const { product: p, stock: s } = item;
+  return join(
+    p.manufacturer,
+    p.part_number,
+    s.details.serial,
+    s.details.location,
+  );
+}
+
+function place(position, machines = []) {
+  const machine = machines.find((m) => m.id === position.machine_id);
+  return join(
+    machine?.name || position.machine_id,
+    position.slot ?? "Position pending",
+  );
 }
 function uid() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
@@ -388,7 +420,7 @@ class ShopPanel extends HTMLElement {
       scope: "haShop",
       base: new URL(location.pathname, location.origin),
       parse: (path) =>
-        /^\/(?:new|item\/[a-zA-Z0-9_-]{1,96}|machines(?:\/[a-zA-Z0-9_-]{1,96}(?:\/(?:T\d{1,10}|pair))?)?)?$/.test(
+        /^\/(?:new|item\/[a-zA-Z0-9_-]{1,96}|machines(?:\/[a-zA-Z0-9_-]{1,96}(?:\/(?:T\d{1,10}|pair|assign\/[a-zA-Z0-9_-]{1,96}))?)?)?$/.test(
           path,
         )
           ? path
@@ -611,7 +643,7 @@ class ShopPanel extends HTMLElement {
         (!kind || i.product.kind === kind) &&
         (!maker || i.product.manufacturer === maker) &&
         (!location || i.stock.details.location === location) &&
-        matches(i, search),
+        matches(i, search, this.#fleet.machines),
     );
     const active = matched.filter((i) => !i.stock.retired);
     const subset = (id) => (id === "retired" ? matched : active);
@@ -680,7 +712,8 @@ class ShopPanel extends HTMLElement {
 
   #row(item) {
     const { stock: s, product: p } = item;
-    const position = item.mounts[0];
+    const mounted = positions(item);
+    const position = mounted[0];
     const machine = position
       ? (this.#fleet.machines.find((m) => m.id === position.machine_id)?.name ??
         position.machine_id)
@@ -717,8 +750,8 @@ class ShopPanel extends HTMLElement {
           "equipment-card-meta",
           join(
             machine,
-            position.slot,
-            item.mounts.length > 1 ? "+" + (item.mounts.length - 1) : "",
+            position.slot ?? "Position pending",
+            mounted.length > 1 ? "+" + (mounted.length - 1) : "",
           ),
         ),
       );
@@ -791,14 +824,18 @@ class ShopPanel extends HTMLElement {
     }
     if (machines) {
       const machine = this.#fleet.machines.find((m) => m.id === machineId);
-      if (
+      const canPair =
         machine &&
-        slotId === "pair" &&
-        !machine.tools &&
         this.#role === "operator" &&
-        this.#fleet.status === "current"
-      )
-        return this.#pair(machine, null);
+        this.#fleet.status === "current";
+      if (canPair && slotId === "pair") return this.#pair({ machine });
+      if (canPair && slotId === "assign") {
+        const item = this.#items.find(
+          (i) =>
+            i.id === route.split("/")[4] && i.unslotted?.includes(machine.id),
+        );
+        if (item) return this.#pair({ machine, item });
+      }
       const slot =
         machine &&
         slotsFor(machine, this.#items).slots.find((s) => s.slot === slotId);
@@ -806,6 +843,8 @@ class ShopPanel extends HTMLElement {
         this.#show("Slot unavailable").append(
           el("p", "muted", "Refresh the machine to see the latest tool table."),
         );
+      else if (canPair && slot.report && !slot.holder && !slot.cutter)
+        this.#pair({ machine, slot });
       else this.#slot(machine, slot);
       return;
     }
@@ -857,7 +896,9 @@ class ShopPanel extends HTMLElement {
             ? "Haas previously reported " +
                 slot.was +
                 ". Check the physical pairing."
-            : "Haas no longer reports this tool number. Check the physical pairing.",
+            : slot.report
+              ? "This cutter was paired without a live type. Check it against the Haas report."
+              : "Haas no longer reports this tool number. Check the physical pairing.",
         ),
       );
     const preview = el("div", "kit-preview illustration");
@@ -897,9 +938,17 @@ class ShopPanel extends HTMLElement {
       (slot.report || !machine.tools)
     )
       actions.append(
-        button("Pair inventory", () => this.#pair(machine, slot), ""),
+        button("Pair inventory", () => this.#pair({ machine, slot }), ""),
       );
     if (slot.cutter) {
+      if (
+        this.#fleet.status === "current" &&
+        slot.review &&
+        slot.report?.tool_type
+      )
+        actions.append(
+          button("Check cutter", () => this.#checkCutter(machine, slot), ""),
+        );
       const index = slot.cutter.mounts.findIndex(
         (p) => p.machine_id === machine.id && p.slot === slot.slot,
       );
@@ -914,133 +963,423 @@ class ShopPanel extends HTMLElement {
     if (actions.childElementCount) body.append(actions);
   }
 
-  #physicalSlot(parent) {
-    input(parent, "slot", "Tool number", null, {
-      hint: "e.g. T7",
-      required: true,
-      full: true,
-      pattern: "[Tt]?0*[1-9][0-9]*",
-      max: 11,
-    });
-    parent.append(
+  #checkCutter(machine, slot) {
+    const mount = { machine_id: machine.id, slot: slot.slot };
+    const form = this.#sheet(
+      join(machine.name, slot.slot),
+      "Confirm cutter",
+      () => this.#slot(machine, slot),
+      () => ({
+        path: "inventory/" + slot.cutter.id + "/events",
+        revision: slot.cutter.revision,
+        pairing: true,
+        body: {
+          change: { action: "confirm_slot", mount },
+          expected_tool: { tool_type: slot.report.tool_type },
+        },
+        notice: join(machine.name, slot.slot, "Cutter confirmed") + ".",
+      }),
+    );
+    form.append(
+      el("strong", "wide", "Is this cutter still installed?"),
+      el("p", "wide", join(slot.cutter.product.name, partDetails(slot.cutter))),
       el(
         "p",
-        "muted wide",
-        "No live tool table. Confirm the tool number at the machine.",
+        "wide secondary",
+        "Haas type: " + slot.report.tool_type + ". Spares won’t change.",
       ),
     );
   }
 
-  #pair(machine, slot) {
-    let selected;
-    const back = () => (slot ? this.#slot(machine, slot) : this.#dismiss());
-    const form = this.#sheet("Pair inventory", "Pair", back, (values) => {
-      if (!selected) return null;
-      const position = slot?.slot ?? values.slot;
-      return {
-        path: "inventory/" + selected.id + "/events",
-        revision: selected.revision,
-        body: {
-          change: {
-            action: "install",
-            mount: { machine_id: machine.id, slot: position },
-          },
-        },
-        notice: "Paired with " + join(machine.name, position) + ".",
-      };
-    });
-    form.append(el("strong", "wide", join(machine.name, slot?.slot)));
-    if (!slot) this.#physicalSlot(form);
-    const picker = el("div", "wide");
-    const field = input(picker, "query", "Find inventory", null, {
-      type: "search",
-      hint: "Tool, holder, or part number",
-    });
+  #partPicker(parent, machine, slot, onChoose) {
+    const wanted = reportedKind(slot?.report);
+    const pending = (item) => item.unslotted?.includes(machine.id);
+    const rank = (item) =>
+      Number(pending(item) || false) * 2 + Number(item.product.kind === wanted);
+    const candidates = this.#items
+      .filter((item) => {
+        const key = role(item.product.kind);
+        return (
+          !item.stock.retired &&
+          (item.stock.available || canObserve(item) || pending(item)) &&
+          ["cutter", "holder"].includes(key) &&
+          !slot?.[key]
+        );
+      })
+      .sort((a, b) => rank(b) - rank(a));
+    if (!candidates.length) {
+      parent.append(
+        el(
+          "p",
+          "muted",
+          "No matching inventory. Add the tool in Inventory first.",
+        ),
+      );
+      return;
+    }
+    const field = input(
+      parent,
+      "query",
+      slot?.holder
+        ? "Find a cutter"
+        : slot?.cutter
+          ? "Find a holder"
+          : "Find inventory",
+      null,
+      {
+        type: "search",
+        hint: "Name or part number",
+      },
+    );
     field.autocomplete = "off";
     const results = el("div");
     results.id = "parts";
     results.dataset.pickerResults = "";
     const note = el("p", "muted");
     note.dataset.pickerStatus = "";
-    picker.append(results, note);
-    const selection = el("div", "wide");
-    const submit = this.#get("bottom").querySelector('button[type="submit"]');
-    submit.disabled = true;
-    const candidates = this.#items.filter((item) => {
-      const key = role(item.product.kind);
-      return (
-        !item.stock.retired &&
-        item.stock.available &&
-        ["cutter", "holder"].includes(key) &&
-        !slot?.[key]
-      );
-    });
-    if (!candidates.length) {
-      form.append(
-        el(
-          "p",
-          "muted wide",
-          "No available stock for this slot. Add or count a matching item in Inventory.",
-        ),
-      );
-      return;
+    parent.append(results, note);
+    // Only show internal IDs when two otherwise identical choices need them.
+    const names = new Set();
+    const ambiguous = new Set();
+    const identity = (i) => join(i.product.name, partDetails(i));
+    for (const item of candidates) {
+      if (names.has(identity(item))) ambiguous.add(identity(item));
+      names.add(identity(item));
     }
-    const clear = () => {
-      selected = null;
-      selection.replaceChildren();
-      submit.disabled = true;
-    };
-    field.addEventListener("input", clear);
-    createSearchPicker(picker, {
-      label: "Available inventory",
+    const picker = createSearchPicker(parent, {
+      label: "Matching inventory",
       search: (query) =>
         candidates
-          .filter((item) => matches(item, query.toLocaleLowerCase()))
-          .slice(0, 50)
+          .filter((item) =>
+            matches(item, query.toLocaleLowerCase(), this.#fleet.machines),
+          )
           .map((item) => ({
             id: item.id,
             label: item.product.name,
             description: join(
-              item.product.part_number,
-              item.stock.details.location,
-              item.stock.available + " available",
-              item.id,
+              item.product.kind === wanted ? "Matches Haas type" : "",
+              partDetails(item),
+              ambiguous.has(identity(item)) ? item.id : "",
+              pending(item) ? "Position pending" : "",
             ),
           })),
       onSelect: (option) => {
-        selected = candidates.find((item) => item.id === option.id);
-        if (!selected) return;
-        const preview = el("div", "kit-preview illustration");
-        preview.append(
-          assembly({
-            ...slot,
-            slot: slot?.slot ?? "Preview",
-            [role(selected.product.kind)]: selected,
-          }),
+        const chosen = candidates.find((i) => i.id === option.id);
+        if (!chosen) return;
+        field.blur();
+        parent.hidden = true;
+        onChoose(
+          chosen,
+          (keyboard) => {
+            parent.hidden = false;
+            if (keyboard) field.focus();
+            else picker.refresh();
+          },
+          ambiguous.has(identity(chosen)),
         );
-        selection.replaceChildren(
-          el("strong", null, selected.product.name),
-          el(
-            "p",
-            "muted",
-            join(
-              selected.stock.details.location,
-              selected.id,
-              selected.stock.available + " available",
-            ),
-          ),
-          preview,
-          el("p", "eyebrow", "Preview only · Confirm the physical assembly."),
-        );
-        submit.disabled = false;
       },
     });
-    form.append(picker, selection);
-    if (slot) field.focus();
+    // Put likely matches on screen without raising a phone keyboard.
+    picker.refresh();
+  }
+
+  #positionField(parent, machine, item, required, onChange) {
+    const key = role(item.product.kind);
+    const fixture = key === "fixture";
+    const title =
+      (fixture ? "Table position" : "Tool number") +
+      (required ? "" : " (optional)");
+    const { slots } = slotsFor(machine, this.#items);
+    if (!fixture && machine.tools) {
+      const valid = slots.filter((s) => s.report && !s.review && !s[key]);
+      const field = input(parent, "slot", title, "", {
+        choices: {
+          "": !valid.length
+            ? "No open numbers"
+            : required
+              ? "Select a tool number"
+              : "Add later",
+          ...Object.fromEntries(
+            valid.map((s) => [
+              s.slot,
+              join(s.slot, locationText(machine, s.report), s.report.tool_type),
+            ]),
+          ),
+        },
+        required,
+      });
+      field.onchange = () =>
+        onChange(valid.find((s) => s.slot === field.value));
+      return;
+    }
+    const field = input(parent, "slot", title, null, {
+      hint: fixture ? "e.g. TABLE-A" : "e.g. T7",
+      required,
+      pattern: fixture ? "[a-zA-Z0-9_\\-]{1,96}" : "[Tt]?0*[1-9][0-9]*",
+      max: fixture ? 96 : 11,
+    });
+    if (!fixture)
+      parent.append(
+        el(
+          "p",
+          "muted",
+          "No live tool table. Use the T number, not the pocket.",
+        ),
+      );
+    field.onkeydown = (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        field.blur();
+      }
+    };
+    field.oninput = () => {
+      const raw = field.value.trim();
+      if (!raw || !field.validity.valid) return onChange(null);
+      const number = fixture
+        ? raw.toUpperCase()
+        : "T" + Number(raw.replace(/^[Tt]/, ""));
+      onChange(
+        (!fixture && slots.find((s) => s.slot === number)) || { slot: number },
+      );
+    };
+  }
+
+  // Slot-first and item-first routes share one confirmation. Neither purchase
+  // quantities nor telemetry decide whether the operator used a spare.
+  #pair({ machine, slot, item }) {
+    let part = item;
+    let target = machine;
+    let position = slot;
+    let primary;
+    const form = this.#sheet(
+      machine && item
+        ? "Add position"
+        : item
+          ? "Pair to machine"
+          : "Pair inventory",
+      "Already installed",
+      null,
+      (_, choice) => {
+        const action = choice === "install" ? "install" : primary;
+        if (
+          !target ||
+          !part ||
+          submit.disabled ||
+          !action ||
+          (action === "install" && !position?.slot)
+        )
+          return null;
+        const mount = { machine_id: target.id, slot: position?.slot ?? null };
+        const body = { change: { action, mount } };
+        if (position?.report)
+          body.expected_tool = { tool_type: position.report.tool_type ?? null };
+        return {
+          path: "inventory/" + part.id + "/events",
+          revision: part.revision,
+          pairing: true,
+          body,
+          notice:
+            join(
+              target.name,
+              mount.slot ?? "Position pending",
+              action === "install" ? "Used 1 spare" : "Spares unchanged",
+            ) + ".",
+        };
+      },
+    );
+    const actions = this.#get("bottom").querySelector(".actions");
+    const submit = actions.querySelector('button[type="submit"]');
+    // Close is always in the heading. Never swap a Cancel touch target
+    // for a stock-decrementing one when a user picks a different item.
+    actions.classList.add("pairing-actions");
+    const useSpare = el("button", "quiet", "Use 1 spare");
+    useSpare.type = "submit";
+    useSpare.value = "install";
+    useSpare.setAttribute("form", form.id);
+    actions.insertBefore(useSpare, submit);
+    // Never let an implicit Enter choose between two different stock changes.
+    form.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && event.target.matches("input"))
+        event.preventDefault();
+    });
+    const controls = el("div", "wide");
+    const selection = el("div", "wide");
+    const location = el("div", "wide kit-action-with-hint");
+    const preview = el("div", "wide");
+    const effect = el("p", "wide secondary");
+    effect.id = "pair-effect";
+    effect.role = "status";
+    submit.setAttribute("aria-describedby", effect.id);
+    useSpare.setAttribute("aria-describedby", effect.id);
+    const show = () => {
+      preview.replaceChildren();
+      preview.hidden = true;
+      effect.hidden = true;
+      submit.disabled = true;
+      useSpare.disabled = useSpare.hidden = true;
+      primary = null;
+      this.#get("bottom").hidden = !part || !target;
+      if (!part || !target) return;
+      const assigning = part.unslotted?.includes(target.id);
+      const existing = canObserve(part);
+      const key = role(part.product.kind);
+      const numbered = !!position?.slot;
+      primary = assigning
+        ? "assign_slot"
+        : existing
+          ? "already_installed"
+          : "install";
+      submit.textContent = assigning
+        ? "Save position"
+        : existing
+          ? "Already installed"
+          : "Use 1 spare";
+      effect.hidden = false;
+      if (position?.[key] || position?.review) {
+        effect.textContent = "Check this position. It already has a pairing.";
+        return;
+      }
+      if (numbered && key !== "fixture") {
+        preview.hidden = false;
+        const view = el("div", "kit-preview illustration");
+        view.append(assembly({ ...position, [key]: part }));
+        const other = key === "cutter" ? position.holder : position.cutter;
+        preview.append(
+          view,
+          el(
+            "p",
+            "eyebrow",
+            other ? "With " + other.product.name : "Schematic · Not to scale",
+          ),
+        );
+        const wanted = reportedKind(position.report);
+        if (key === "cutter" && wanted && wanted !== part.product.kind)
+          preview.prepend(
+            el(
+              "p",
+              "warning",
+              "Haas reports " +
+                position.report.tool_type +
+                ". Check the cutter before saving.",
+            ),
+          );
+      }
+      const current = part.mounts
+        .filter((m) => m.machine_id === target.id)
+        .map((m) => m.slot);
+      const spare = numbered && part.stock.available > 0 && !assigning;
+      if (assigning) {
+        effect.textContent =
+          "This piece is already on " +
+          target.name +
+          ". Only its position changes.";
+      } else if (!existing) {
+        effect.textContent =
+          "This serial number is in stock. Pairing moves it to the machine.";
+      } else if (!numbered && current.length) {
+        submit.textContent = "Record another piece";
+        effect.textContent =
+          "Already here: " +
+          current.join(", ") +
+          ". Only record another piece if it’s a separate tool. Spares won’t change.";
+      } else if (!numbered) {
+        effect.textContent = "Add the position later. Spares won’t change.";
+      } else if (spare) {
+        effect.textContent =
+          "Already installed leaves " +
+          part.stock.available +
+          (part.stock.available === 1 ? " spare" : " spares") +
+          " in the bin.";
+      } else {
+        effect.textContent = "Spares won’t change.";
+      }
+      submit.disabled = !numbered && primary !== "already_installed";
+      useSpare.hidden = useSpare.disabled = !(existing && spare);
+    };
+    const choosePosition = () => {
+      location.replaceChildren();
+      position = slot;
+      location.hidden = !part || !target || !!slot;
+      if (!location.hidden)
+        this.#positionField(
+          location,
+          target,
+          part,
+          !canObserve(part) || !!part.unslotted?.includes(target.id),
+          (value) => {
+            position = value;
+            show();
+          },
+        );
+      show();
+    };
+    const choosePart = (picked, reset, showId = false) => {
+      part = picked;
+      selection.hidden = false;
+      selection.replaceChildren(el("strong", "", part.product.name));
+      const meta = join(partDetails(part), showId ? part.id : "");
+      if (meta) selection.append(el("span", "equipment-card-meta", meta));
+      if (reset) {
+        const change = button("Change", (event) => {
+          part = null;
+          selection.hidden = true;
+          selection.replaceChildren();
+          choosePosition();
+          reset(event.detail === 0);
+        });
+        change.setAttribute("aria-label", "Change tool");
+        selection.append(change);
+      }
+      choosePosition();
+      this.#get("body").scrollTop = 0;
+      this.#get("heading").focus({ preventScroll: true });
+    };
+    if (machine) {
+      const context = el("div", "wide");
+      context.append(el("strong", "", join(machine.name, slot?.slot)));
+      if (slot?.report)
+        context.append(
+          el(
+            "span",
+            "equipment-card-meta",
+            join(locationText(machine, slot.report), slot.report.tool_type),
+          ),
+        );
+      form.append(context);
+    }
+    selection.hidden = true;
+    form.append(selection, controls, location, preview, effect);
+    if (!machine) {
+      const machines = this.#fleet.machines;
+      const selector = input(controls, "machine", "Machine", "", {
+        choices: {
+          "": "Select a machine",
+          ...Object.fromEntries(
+            machines.map((m) => [
+              m.id,
+              m.model && !m.name.toLowerCase().includes(m.model.toLowerCase())
+                ? join(m.name, m.model)
+                : m.name,
+            ]),
+          ),
+        },
+        required: true,
+      });
+      selector.onchange = () => {
+        target = machines.find((m) => m.id === selector.value);
+        choosePosition();
+      };
+    } else if (item) controls.hidden = true;
+    if (item) choosePart(item);
+    else {
+      choosePosition();
+      this.#partPicker(controls, machine, slot, choosePart);
+    }
   }
 
   #details(item) {
-    const { product: p, stock: s, mounts } = item;
+    const { product: p, stock: s } = item;
+    const mounts = positions(item);
     const body = this.#show(p.name);
     const writable = this.#role === "operator";
     body.append(el("p", "secondary", label(item)));
@@ -1062,12 +1401,12 @@ class ShopPanel extends HTMLElement {
     body.append(counts);
     if (s.retired) body.append(createStatusBadge("Retired"));
     if (s.needs_count) {
-      const note = el("p", "warning");
+      const note = el("p", "secondary");
       note.textContent =
         (s.pending
           ? "Ramp: " + s.pending + " purchased."
           : "Ramp: quantity unknown.") +
-        " Count the usable spares in this bin. Purchases are not added to stock automatically.";
+        " Count only usable spares, not mounted pieces.";
       body.append(note);
     }
     if (s.reorder_requested)
@@ -1080,18 +1419,26 @@ class ShopPanel extends HTMLElement {
     if (writable) {
       if (s.retired) controls.append(action("Restore item", "restore", ""));
       else {
+        const pairable =
+          (s.available || canObserve(item)) &&
+          role(p.kind) &&
+          this.#fleet.status === "current" &&
+          this.#fleet.machines.length;
+        if (pairable)
+          controls.append(
+            button(
+              "Pair to machine",
+              () => this.#pair({ item }),
+              s.needs_count ? "" : "quiet",
+            ),
+          );
         if (s.needs_count)
-          controls.append(action("Confirm count", "count", ""));
+          controls.append(
+            action("Confirm count", "count", pairable ? "quiet" : ""),
+          );
         if (s.available || mounts.length)
           controls.append(action("Report broken", "break", "report"));
         if (s.broken) controls.append(action("Repair", "repair"));
-        if (
-          s.available &&
-          role(p.kind) &&
-          this.#fleet.status === "current" &&
-          this.#fleet.machines.length
-        )
-          controls.append(action("Pair to machine", "install", "quiet"));
       }
       body.append(controls);
     }
@@ -1099,7 +1446,6 @@ class ShopPanel extends HTMLElement {
       ["Location", s.details.location || "Not set"],
       ["Serial number", s.details.serial],
       ["Minimum spares", s.details.minimum],
-      ["Inventory ID", item.id],
     ]);
     body.append(details);
     for (const mount of mounts) {
@@ -1110,6 +1456,18 @@ class ShopPanel extends HTMLElement {
         body.append(
           el("p", "muted", place(mount) + " · Not listed in Haas Stats"),
         );
+        continue;
+      }
+      if (!mount.slot) {
+        const status = el("div", "actions");
+        status.append(
+          el("span", "secondary", join(machine.name, "Position pending")),
+        );
+        if (writable && this.#fleet.status === "current")
+          status.append(
+            button("Add position", () => this.#pair({ machine, item })),
+          );
+        body.append(status);
         continue;
       }
       const route =
@@ -1174,7 +1532,10 @@ class ShopPanel extends HTMLElement {
       spec.append(button("Edit product", () => this.#editProduct(item)));
     body.append(spec);
     const tag = el("details", "kit-disclosure");
-    tag.append(el("summary", null, "Link and label"));
+    tag.append(
+      el("summary", null, "Link and label"),
+      facts([["Inventory ID", item.id]]),
+    );
     const url = this.#nav.url("/item/" + item.id).href;
     const permalink = el("a", "external", "Open item link");
     permalink.href = url;
@@ -1244,7 +1605,7 @@ class ShopPanel extends HTMLElement {
         );
       }
       const ledger = el("ol", "kit-activity-feed");
-      function show(n) {
+      const show = (n) => {
         ledger.replaceChildren();
         for (const event of recent.slice(0, n)) {
           const row = el("li");
@@ -1269,20 +1630,19 @@ class ShopPanel extends HTMLElement {
               "p",
               "secondary",
               join(
-                s.available + " available",
+                s.needs_count && !s.available ? "" : s.available + " available",
                 s.broken ? s.broken + " broken" : "",
-                s.needs_count
-                  ? s.pending
-                    ? s.pending + " to count"
-                    : "Needs count"
-                  : "",
-                ...event.item.mounts.map(place),
+                s.needs_count ? "Needs count" : "",
+                s.needs_count && s.pending ? s.pending + " purchased" : "",
+                ...positions(event.item).map((m) =>
+                  place(m, this.#fleet.machines),
+                ),
               ),
             ),
           );
           ledger.append(row);
         }
-      }
+      };
       section.append(ledger);
       show(5);
       if (recent.length > 5)
@@ -1311,7 +1671,8 @@ class ShopPanel extends HTMLElement {
     const submit = el("button", destructive ? "danger" : "", submitText);
     submit.type = "submit";
     submit.setAttribute("form", "edit");
-    actions.append(cancel, submit);
+    if (back) actions.append(cancel);
+    actions.append(submit);
     footer.append(error, actions);
     footer.hidden = false;
     body.append(form);
@@ -1326,7 +1687,7 @@ class ShopPanel extends HTMLElement {
           value.trim() || null,
         ]),
       );
-      const request = onSave(fields);
+      const request = onSave(fields, event.submitter?.value);
       if (!request) return;
       const fingerprint = JSON.stringify(request);
       if (!intent || intent.fingerprint !== fingerprint)
@@ -1337,6 +1698,7 @@ class ShopPanel extends HTMLElement {
       ++this.#generation;
       error.hidden = true;
       cancel.disabled = this.#get("close").disabled = true;
+      form.inert = actions.inert = true;
       setButtonBusy(submit, true);
       let saved;
       try {
@@ -1349,9 +1711,20 @@ class ShopPanel extends HTMLElement {
         error.textContent = reason.status
           ? reason.message
           : "No confirmation received. Retry without changing the form.";
+        if (request.pairing && [409, 412].includes(reason.status)) {
+          error.textContent =
+            "Tool table or inventory changed. Check the current pairing. ";
+          error.append(
+            button("Refresh", async () => {
+              await this.#refresh(false);
+              this.#showRoute();
+            }),
+          );
+        }
         error.hidden = false;
       } finally {
         this.#busy = false;
+        form.inert = actions.inert = false;
         setButtonBusy(submit, false);
         cancel.disabled = this.#get("close").disabled = false;
       }
@@ -1359,6 +1732,14 @@ class ShopPanel extends HTMLElement {
       // The committed response is authoritative even if the next refresh fails.
       this.#items = this.#items.filter((i) => i.id !== saved.id).concat(saved);
       this.#render();
+      if (
+        this.#route.startsWith("/item/") &&
+        this.#returnTo.startsWith("/machines/")
+      ) {
+        // An undo or break may have just emptied the source slot. Return to
+        // the machine, not a new picker obscuring the successful change.
+        this.#returnTo = this.#returnTo.split("/").slice(0, 3).join("/");
+      }
       if (this.#route !== "/") this.#dismiss();
       setNotice(
         this.#get("notice"),
@@ -1528,12 +1909,15 @@ class ShopPanel extends HTMLElement {
   }
 
   #action(item, action, latest, selectedPosition = null) {
-    const { stock: s, mounts } = item;
+    const s = item.stock;
+    const mounts = positions(item);
     const [title, save, detail, notice] = {
       break: [
         "Report broken",
         "Mark broken",
-        "One piece moves to broken stock. The holder and other slots are unchanged.",
+        selectedPosition != null
+          ? "Only this cutter moves to broken stock. The holder stays in place."
+          : "Only the selected piece moves to broken stock.",
         "Marked one broken.",
       ],
       count: [
@@ -1559,12 +1943,6 @@ class ShopPanel extends HTMLElement {
         "Discard one",
         "Remove one broken piece from this record. Its history stays available.",
         "Discard recorded.",
-      ],
-      install: [
-        "Pair to machine",
-        "Pair",
-        "Record a physical placement. No commands are sent to the machine.",
-        "Placement saved.",
       ],
       remove: [
         "Remove tool",
@@ -1611,22 +1989,33 @@ class ShopPanel extends HTMLElement {
         "Change reversed.",
       ],
     }[action];
+    // A slot already identifies one physical piece. Only ask which one
+    // from an inventory record that has more than one possible answer.
+    const pieces = Object.fromEntries(
+      mounts.map((m, i) => [String(i), place(m, this.#fleet.machines)]),
+    );
+    if (s.available && action === "break")
+      pieces.spare = join(
+        "Spare",
+        s.details.location,
+        s.available + " available",
+      );
+    const keys = Object.keys(pieces);
+    const fixed = selectedPosition ?? (keys.length === 1 ? keys[0] : null);
     const form = this.#sheet(
       title,
       save,
       () => (selectedPosition ? this.#showRoute() : this.#details(item)),
       (values) => {
         const change = { action };
-        if (["break", "remove"].includes(action))
-          change.mount =
-            values.position === "spare"
-              ? null
-              : {
-                  machine_id: mounts[Number(values.position)].machine_id,
-                  slot: mounts[Number(values.position)].slot,
-                };
-        if (action === "install")
-          change.mount = { machine_id: values.machine, slot: values.slot };
+        if (["break", "remove"].includes(action)) {
+          const position = fixed ?? values.position;
+          if (position === "spare") change.mount = null;
+          else {
+            const { machine_id, slot } = mounts[Number(position)];
+            change.mount = { machine_id, slot };
+          }
+        }
         if (["receive", "count"].includes(action))
           change.quantity = Number(values.quantity);
         if (action === "update")
@@ -1663,75 +2052,14 @@ class ShopPanel extends HTMLElement {
         },
       );
     }
-    if (action === "install") {
-      const machines = this.#fleet.machines;
-      const selector = input(form, "machine", "Machine", "", {
-        choices: {
-          "": "Select a machine",
-          ...Object.fromEntries(
-            machines.map((m) => [m.id, join(m.name, m.model)]),
-          ),
-        },
-        full: true,
-        required: true,
-      });
-      const area = el("div", "wide");
-      form.append(area);
-      selector.onchange = () => {
-        area.replaceChildren();
-        const machine = machines.find((m) => m.id === selector.value);
-        if (!machine) return;
-        if (role(item.product.kind) === "fixture") {
-          input(area, "slot", "Table position", null, {
-            required: true,
-            max: 96,
-            hint: "e.g. TABLE-A",
-            pattern: "[a-zA-Z0-9_\\-]{1,96}",
-          });
-          return;
-        }
-        if (machine.tools) {
-          const slots = slotsFor(machine, this.#items).slots.filter(
-            (slot) =>
-              slot.report && !slot.review && !slot[role(item.product.kind)],
-          );
-          input(area, "slot", "Tool number", "", {
-            choices: {
-              "": slots.length ? "Select a slot" : "No open slots",
-              ...Object.fromEntries(
-                slots.map((slot) => [
-                  slot.slot,
-                  join(
-                    slot.slot,
-                    locationText(machine, slot.report),
-                    slot.report.tool_type,
-                  ),
-                ]),
-              ),
-            },
-            required: true,
-          });
-        } else this.#physicalSlot(area);
-      };
-    }
     if (action === "remove" || action === "break") {
-      const positions = Object.fromEntries(
-        mounts.map((m, i) => [String(i), place(m)]),
-      );
-      if (s.available && action === "break")
-        positions.spare = join(
-          "Spare",
-          s.details.location,
-          s.available + " available",
-        );
-      const selected =
-        selectedPosition ??
-        (Object.keys(positions).length === 1 ? Object.keys(positions)[0] : "");
-      input(form, "position", "Which piece?", selected, {
-        choices: { "": "Select a piece", ...positions },
-        required: true,
-        full: true,
-      });
+      if (fixed != null) form.append(el("strong", "wide", pieces[fixed]));
+      else
+        input(form, "position", "Which piece?", "", {
+          choices: { "": "Select a piece", ...pieces },
+          required: true,
+          full: true,
+        });
     }
     if (action === "update") this.#stockFields(form, s.details);
     input(form, "note", "Note (optional)", null, { full: true, max: 500 });

@@ -23,7 +23,12 @@ TOKEN = "fictional-inventory-operator-fixture-only"
 
 
 @pytest.fixture
-async def collector() -> AsyncIterator[str]:
+def reported_types() -> dict[int, str]:
+    return {}
+
+
+@pytest.fixture
+async def collector(reported_types: dict[int, str]) -> AsyncIterator[str]:
     async def read(request: web.Request) -> web.Response:
         assert (
             request.path == "/v1/telemetry" and "Authorization" not in request.headers
@@ -47,7 +52,7 @@ async def collector() -> AsyncIterator[str]:
                                     "tool_id": str(number),
                                     "pocket": pocket,
                                     "state": "in_pocket" if pocket else "active",
-                                    "tool_type": kind,
+                                    "tool_type": reported_types.get(number, kind),
                                 }
                                 for number, pocket, kind in [
                                     (4, 0, "Drill"),
@@ -324,17 +329,25 @@ async def test_manual_entry_deep_link_and_session_isolation(page: Page) -> None:
 
 
 @pytest.mark.parametrize(
-    "width,height", [(320, 720), (390, 844), (844, 390), (1280, 900)]
+    "width,height,from_bin",
+    [
+        (320, 720, True),
+        (390, 844, True),
+        (390, 844, False),
+        (844, 390, True),
+        (1280, 900, True),
+    ],
 )
 @pytest.mark.parametrize("theme", ["light", "dark"])
 async def test_live_slot_pairing_and_break(
-    page: Page, width: int, height: int, theme: Literal["light", "dark"]
+    page: Page, width: int, height: int, from_bin: bool, theme: Literal["light", "dark"]
 ) -> None:
     await page.set_viewport_size({"width": width, "height": height})
     await page.emulate_media(color_scheme=theme)
     folder = Path("artifacts/ui")
     await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
-    path = folder / f"{width}-{theme}"
+    suffix = "" if from_bin else "-found"
+    path = folder / f"{width}-{theme}{suffix}"
     await page.get_by_role("link", name="Machines", exact=True).click()
     await expect(page.get_by_role("button", name="Add item")).to_be_hidden()
     await page.get_by_role("link", name="Mill 01").click()
@@ -343,15 +356,33 @@ async def test_live_slot_pairing_and_break(
     await expect(page.locator('[data-slot="T5"]')).to_contain_text("Pocket 7")
     await slot.click()
     dialog = page.get_by_role("dialog")
+    await page.screenshot(path=f"{path}-spindle.png", animations="disabled")
     await dialog.get_by_role("button", name="Pair inventory").click()
-    await dialog.get_by_role("combobox").fill("DR-06")
+    await expect(dialog.get_by_role("option").first).to_contain_text("Carbide drill")
+    await page.screenshot(path=f"{path}-cutters.png", animations="disabled")
+    if from_bin:
+        await dialog.get_by_role("combobox").fill("DR-06")
     await dialog.get_by_role("option", name="Carbide drill").click()
     await expect(
         dialog.get_by_role("img", name="T4 assembly schematic")
     ).to_be_visible()
     await page.screenshot(path=f"{path}-pair.png", animations="disabled")
-    await dialog.get_by_role("button", name="Pair", exact=True).click()
+    boxes = await dialog.locator(".dialog-footer button:visible").evaluate_all(
+        "buttons => buttons.map(b => b.getBoundingClientRect().toJSON())"
+    )
+    assert len(boxes) == 2, boxes
+    assert all(b["height"] >= 44 and b["width"] >= 44 for b in boxes), boxes
+    assert abs(boxes[0]["y"] - boxes[1]["y"]) < 2, boxes
+    assert await dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
+    await expect(dialog.get_by_role("button", name="Already installed")).to_be_enabled()
+    choice = "Use 1 spare" if from_bin else "Already installed"
+    await dialog.get_by_role("button", name=choice, exact=True).click()
     await expect(dialog).to_be_hidden()
+    await expect(
+        page.get_by_text(
+            "Used 1 spare" if from_bin else "Spares unchanged", exact=False
+        )
+    ).to_be_visible()
     await expect(slot).to_contain_text("Carbide drill")
     await page.screenshot(
         path=f"{path}-tools.png", animations="disabled", full_page=True
@@ -368,19 +399,280 @@ async def test_live_slot_pairing_and_break(
     )
     await page.screenshot(path=f"{path}-assembly.png", animations="disabled")
     await dialog.get_by_role("button", name="Report broken").click()
-    await expect(dialog.get_by_label("Which piece?")).to_have_value("0")
+    await expect(dialog.get_by_label("Which piece?")).to_have_count(0)
+    await expect(dialog.get_by_text("Mill 01 · T4", exact=True)).to_be_visible()
+    await page.screenshot(path=f"{path}-mark-broken.png", animations="disabled")
     await dialog.get_by_role("button", name="Mark broken").click()
     await expect(dialog).to_be_hidden()
     await expect(slot).not_to_contain_text("Carbide drill")
     await expect(slot).to_contain_text("ER32 collet chuck")
+    await slot.click()
+    await expect(dialog.get_by_text("Not paired")).to_be_visible()
+    await page.screenshot(path=f"{path}-holder-left.png", animations="disabled")
+    await dialog.get_by_role("button", name="Close").click()
     await page.get_by_role("link", name="All machines").click()
     await page.get_by_role("link", name="Lathe 02").click()
     await expect(page.get_by_text("Machine offline.", exact=False)).to_be_visible()
     await expect(page.locator("[data-slot]")).to_have_count(0)
     await page.get_by_role("link", name="Inventory", exact=True).click()
     await expect(page.get_by_role("link", name="Carbide drill")).to_contain_text(
-        "3 available"
+        "3 available" if from_bin else "4 available"
     )
     await expect(page.get_by_role("link", name="Carbide drill")).to_contain_text(
         "1 broken"
+    )
+
+
+@pytest.mark.parametrize("width,height", [(320, 720), (390, 844), (1280, 900)])
+@pytest.mark.parametrize("theme", ["light", "dark"])
+async def test_slot_first_already_installed_without_count(
+    page: Page, width: int, height: int, theme: Literal["light", "dark"]
+) -> None:
+    """On the floor: recognize a tool, not a SKU, bin count or holder."""
+    await page.set_viewport_size({"width": width, "height": height})
+    await page.emulate_media(color_scheme=theme)
+    folder = Path("artifacts/ui")
+    await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
+
+    async def capture(step: str) -> None:
+        assert await page.locator("ha-shop-panel").evaluate(
+            "el=>el.scrollWidth<=el.clientWidth"
+        )
+        await page.screenshot(
+            path=folder / f"{width}-{theme}-{step}.png", animations="disabled"
+        )
+
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await expect(page.get_by_role("link", name="Mill 01")).to_be_visible()
+    await capture("00-machines")
+    await page.get_by_role("link", name="Mill 01").click()
+    target = page.locator('[data-slot="T17"]')
+    await expect(target).to_contain_text("Pocket 6")
+    await capture("01-slots")
+    await target.click()
+    dialog = page.get_by_role("dialog")
+    first = dialog.get_by_role("option").first
+    await expect(first).to_contain_text("Spot drill, 3 mm")
+    assert not await dialog.get_by_role("combobox").evaluate("el=>el.matches(':focus')")
+    await capture("02-find")
+    await first.click()
+    await expect(dialog.get_by_role("combobox")).to_be_hidden()
+    await expect(
+        dialog.get_by_role("img", name="T17 assembly schematic")
+    ).to_be_visible()
+    await expect(dialog.get_by_role("button", name="Use 1 spare")).to_be_hidden()
+    assert await dialog.locator(".dialog-body").evaluate(
+        "el=>el.scrollWidth<=el.clientWidth+1"
+    )
+    await capture("03-confirm")
+    change = dialog.get_by_role("button", name="Change tool")
+    await change.click()
+    search = dialog.get_by_role("combobox")
+    await expect(first).to_be_visible()
+    await expect(search).not_to_be_focused()
+    await first.click()
+    await change.press("Enter")
+    await expect(search).to_be_focused()
+    await search.fill("spot")
+    await search.press("ArrowDown")
+    await search.press("Enter")
+    await dialog.get_by_role("button", name="Already installed").click()
+    await expect(dialog).to_be_hidden()
+    await expect(target).to_contain_text("Spot drill, 3 mm")
+    await expect(page.get_by_text("Spares unchanged", exact=False)).to_be_visible()
+    await page.screenshot(
+        path=folder / f"{width}-{theme}-04-saved.png",
+        animations="disabled",
+        full_page=True,
+    )
+    await target.click()
+    await capture("04-paired")
+    await expect(dialog.get_by_text("Not paired")).to_be_visible()
+    await expect(dialog.get_by_role("button", name="Report broken")).to_be_visible()
+    await dialog.get_by_role("link", name="Spot drill").click()
+    await expect(
+        dialog.get_by_text("Recorded as already installed", exact=True)
+    ).to_be_visible()
+    await expect(dialog.get_by_role("button", name="Confirm count")).to_be_visible()
+    await expect(dialog.get_by_text("Ramp: 5 purchased.", exact=False)).to_be_visible()
+    await capture("05-history")
+    await dialog.get_by_role("button", name="Undo last change").click()
+    await dialog.get_by_role("button", name="Undo", exact=True).click()
+    await expect(dialog).to_be_hidden()
+    await expect(target).not_to_contain_text("Spot drill, 3 mm")
+
+
+@pytest.mark.parametrize("theme", ["light", "dark"])
+async def test_item_first_record_machine_then_resolve_position(
+    page: Page, theme: Literal["light", "dark"]
+) -> None:
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await page.emulate_media(color_scheme=theme)
+    folder = Path("artifacts/ui")
+    await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
+    path = folder / f"390-{theme}"
+    row = page.get_by_role("link", name="Spot drill")
+    await row.scroll_into_view_if_needed()
+    await page.screenshot(path=f"{path}-a-start.png", animations="disabled")
+    await row.click()
+    dialog = page.get_by_role("dialog")
+    await expect(dialog.get_by_text("Ramp purchase to count")).to_be_visible()
+    await expect(dialog.get_by_text("Needs count · 5 purchased")).to_be_visible()
+    await expect(dialog.get_by_text("0 available", exact=False)).to_have_count(0)
+    await page.screenshot(path=f"{path}-a-item.png", animations="disabled")
+    await dialog.get_by_role("button", name="Pair to machine").click()
+    await page.screenshot(path=f"{path}-a-select.png", animations="disabled")
+    await dialog.get_by_role("combobox", name="Machine").select_option("lathe")
+    await expect(dialog.get_by_label("Tool number")).to_be_empty()
+    await page.screenshot(path=f"{path}-b-machine.png", animations="disabled")
+    await dialog.get_by_role("button", name="Already installed").click()
+    await expect(dialog).to_be_hidden()
+    await expect(row).to_contain_text("Lathe 02")
+    await expect(row).to_contain_text("Position pending")
+    await expect(row).to_contain_text("Needs count")
+    await page.screenshot(
+        path=f"{path}-c-recorded.png", animations="disabled", full_page=True
+    )
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await expect(page.get_by_role("link", name="Lathe 02")).to_be_visible()
+    await page.screenshot(path=f"{path}-c-lathe.png", animations="disabled")
+    await page.get_by_role("link", name="Lathe 02").click()
+    await expect(page.locator("[data-slot]")).to_have_count(0)
+    await page.screenshot(path=f"{path}-d-pending.png", animations="disabled")
+    await page.get_by_role("link", name="Spot drill").click()
+    confirm = dialog.get_by_role("button", name="Save position")
+    await expect(confirm).to_be_disabled()
+    await dialog.get_by_label("Tool number").fill("07")
+    await page.screenshot(path=f"{path}-e-position.png", animations="disabled")
+    await confirm.click()
+    await expect(dialog).to_be_hidden()
+    await expect(page.locator('[data-slot="T7"]')).to_contain_text("Spot drill")
+    await expect(page.get_by_role("heading", name="Position pending")).to_be_hidden()
+    await page.screenshot(path=f"{path}-f-confirmed.png", animations="disabled")
+    await page.get_by_role("link", name="Inventory", exact=True).click()
+    await row.click()
+    await expect(dialog.get_by_text("Position confirmed", exact=True)).to_be_visible()
+    await expect(dialog.get_by_role("button", name="Confirm count")).to_be_visible()
+    await dialog.get_by_role("button", name="Report broken").click()
+    await dialog.get_by_role("button", name="Mark broken").click()
+    await expect(row).to_contain_text("1 broken")
+    await expect(row).not_to_contain_text("Lathe 02")
+
+
+async def test_pair_counted_item_without_spending_or_moving_its_spares(
+    page: Page,
+) -> None:
+    await page.set_viewport_size({"width": 390, "height": 844})
+    row = page.get_by_role("link", name="Carbide drill")
+    await row.click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_role("button", name="Pair to machine").click()
+    await dialog.get_by_role("combobox", name="Machine").select_option("mill")
+    await dialog.get_by_label("Tool number").select_option("T4")
+    await expect(
+        dialog.get_by_role(
+            "img", name="T4 assembly schematic: ER32 collet chuck, Carbide drill"
+        )
+    ).to_be_visible()
+    await dialog.get_by_role("button", name="Already installed").click()
+    await expect(dialog).to_be_hidden()
+    await expect(row).to_contain_text("4 available")
+    await expect(row).to_contain_text("Mill 01 · T4")
+    await page.get_by_role("searchbox").fill("Mill 01 T4")
+    await expect(row).to_be_visible()
+    await row.click()
+    await dialog.get_by_role("button", name="Report broken").click()
+    which = dialog.get_by_label("Which piece?")
+    await expect(which).to_have_value("")
+    await expect(which).to_contain_text("Mill 01 · T4")
+    await expect(which).to_contain_text("Spare")
+    await dialog.get_by_role("button", name="Cancel").click()
+    await dialog.get_by_role("button", name="Pair to machine").click()
+    await dialog.get_by_role("combobox", name="Machine").select_option("mill")
+    assert await dialog.locator('option[value="T4"]').count() == 0
+    await expect(dialog.get_by_text("Already here: T4", exact=False)).to_be_visible()
+    await expect(
+        dialog.get_by_role("button", name="Record another piece")
+    ).to_be_visible()
+    await dialog.get_by_role("button", name="Close").click()
+    await expect(dialog).to_be_hidden()
+    await expect(row).to_contain_text("4 available")
+
+
+async def test_unfiltered_picker_can_reach_the_whole_catalog(
+    service: str, page: Page
+) -> None:
+    batch = {
+        "lines": [
+            {
+                "name": f"Stub drill {n:02d}",
+                "kind": "drill",
+                "quantity": 1,
+                "source_key": f"{n:064x}",
+            }
+            for n in range(60)
+        ]
+    }
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as session:
+        async with session.post("/v1/imports/preview", json=batch) as response:
+            review = (await response.json())["review"]
+        async with session.post(
+            "/v1/imports",
+            json={"batch": batch, "review": review},
+            headers={"Idempotency-Key": "catalog"},
+        ) as response:
+            assert response.status == 200
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(page.get_by_role("link", name="Stub drill 59")).to_be_visible()
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    await page.locator('[data-slot="T4"]').click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_role("button", name="Pair inventory").click()
+    last = dialog.get_by_role("option", name="Stub drill 59")
+    await expect(last).to_have_count(1)
+    await last.click()
+    await expect(dialog.get_by_role("button", name="Already installed")).to_be_enabled()
+    await expect(dialog.get_by_role("button", name="Use 1 spare")).to_be_hidden()
+
+
+async def test_check_an_existing_cutter_when_haas_first_reports_its_type(
+    service: str, page: Page, reported_types: dict[int, str]
+) -> None:
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    slot = page.locator('[data-slot="T12"]')
+    await slot.click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_role("option", name="Carbide drill").click()
+    await dialog.get_by_role("button", name="Already installed").click()
+    await expect(slot).to_contain_text("Carbide drill")
+    await expect(slot).not_to_contain_text("Check pairing")
+    reported_types[12] = "Drill"
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as session:
+        async with asyncio.timeout(24):
+            while True:
+                async with session.get("/v1/machines/mill/tools") as response:
+                    assert response.status == 200
+                    if "T12" in (await response.json())["needs_review"]:
+                        break
+                await asyncio.sleep(0.25)
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(slot).to_contain_text("Check pairing")
+    await slot.click()
+    await expect(dialog.get_by_text("without a live type", exact=False)).to_be_visible()
+    await dialog.get_by_role("button", name="Check cutter").click()
+    await expect(dialog.get_by_text("Haas type: Drill", exact=False)).to_be_visible()
+    await dialog.get_by_role("button", name="Confirm cutter").click()
+    await expect(dialog).to_be_hidden()
+    await expect(slot).not_to_contain_text("Check pairing")
+    await expect(slot).to_contain_text("Carbide drill")
+    await page.get_by_role("link", name="Inventory", exact=True).click()
+    await expect(page.get_by_role("link", name="Carbide drill")).to_contain_text(
+        "4 available"
     )

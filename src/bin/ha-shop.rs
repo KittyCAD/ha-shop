@@ -4,8 +4,8 @@ use ha_shop::{
     api::System,
     haas::{Feed, Fleet, MachineTools, TableKind},
     model::{
-        self, Action, Changes, CreateItem, Details, Filter, Geometry, Item, Kind, Mount, Product,
-        RecordEvent, Snapshot, Summary,
+        self, Action, Changes, CreateItem, Details, Filter, Geometry, Item, Kind, Location, Mount,
+        Product, RecordEvent, Snapshot, Summary,
     },
     ramp::{Apply, Preview},
 };
@@ -165,10 +165,13 @@ enum Command {
     Broke {
         #[command(flatten)]
         change: Change,
-        #[arg(long,requires="slot",value_parser=valid_id)]
+        #[arg(long,value_parser=valid_id)]
         machine: Option<String>,
         #[arg(long,requires="machine",value_parser=valid_id)]
         slot: Option<String>,
+        /// Break the observed piece with no known tool number, not a spare.
+        #[arg(long, requires = "machine", conflicts_with = "slot")]
+        unslotted: bool,
     },
     /// Move one repaired piece back into usable stock.
     Repair(Change),
@@ -184,10 +187,27 @@ enum Command {
         change: Change,
         quantity: u32,
     },
-    /// Install one piece in a machine slot. Does not write to any controller.
-    Install(Placement),
+    /// Install one spare, or record a piece already on the machine.
+    Install {
+        #[command(flatten)]
+        placement: Placement,
+        /// Record a physical observation without changing spares. Slot optional.
+        #[arg(long)]
+        already_installed: bool,
+    },
+    /// Attach an existing unslotted piece to its confirmed position.
+    AssignSlot {
+        #[command(flatten)]
+        placement: Placement,
+    },
     /// Return a mounted piece to available stock.
-    Remove(Placement),
+    Remove {
+        #[command(flatten)]
+        placement: Placement,
+        /// Return the piece with no known tool number.
+        #[arg(long, conflicts_with = "slot")]
+        unslotted: bool,
+    },
     /// Flag an item for replenishment. Never places an order.
     Reorder(Change),
     /// Reverse the latest operator change by its event sequence.
@@ -225,7 +245,7 @@ struct Placement {
     #[arg(long,value_parser=valid_id)]
     machine: String,
     #[arg(long,value_parser=valid_id)]
-    slot: String,
+    slot: Option<String>,
 }
 #[derive(Subcommand)]
 enum Ramp {
@@ -322,6 +342,9 @@ fn list_tools(id: &str, tools: &MachineTools) -> Result<()> {
         .is_some_and(|m| m.table_kind == Some(TableKind::Lathe));
     let mut slots = std::collections::BTreeMap::<&str, Vec<String>>::new();
     for item in &tools.paired {
+        if item.unslotted.contains(id) {
+            writeln!(out, "Position pending: {} ({})", item.product.name, item.id)?;
+        }
         for p in &item.mounts {
             if p.machine_id == id {
                 slots.entry(&p.slot).or_default().push(format!(
@@ -409,7 +432,7 @@ fn list(rows: &[Item]) -> Result<()> {
             "{:<24} {:>5} {:>6} {:>6} {:>7}  {:<15} {}{}{}",
             item.id,
             s.available,
-            item.mounts.len(),
+            item.mounted(),
             s.broken,
             pending,
             s.details.location.as_deref().unwrap_or("-"),
@@ -496,6 +519,7 @@ impl Api {
             &RecordEvent {
                 change: action,
                 note: change.note,
+                expected_tool: None,
             },
         )
         .await
@@ -691,13 +715,16 @@ async fn main() -> Result<()> {
             change,
             machine,
             slot,
+            unslotted,
         } => {
+            ensure!(
+                machine.is_none() || slot.is_some() || unslotted,
+                "specify --slot or --unslotted with --machine"
+            );
             api.change(
                 change,
                 Action::Break {
-                    mount: machine
-                        .zip(slot)
-                        .map(|(machine_id, slot)| Mount { machine_id, slot }),
+                    mount: machine.map(|machine_id| Location { machine_id, slot }),
                 },
             )
             .await
@@ -709,23 +736,51 @@ async fn main() -> Result<()> {
         Command::Reorder(change) => api.change(change, Action::Reorder).await,
         Command::Repair(change) => api.change(change, Action::Repair).await,
         Command::Undo { change, sequence } => api.change(change, Action::Undo { sequence }).await,
-        Command::Install(p) => {
-            api.change(
-                p.change,
+        Command::Install {
+            placement: p,
+            already_installed,
+        } => {
+            let action = if already_installed {
+                Action::AlreadyInstalled {
+                    mount: Location {
+                        machine_id: p.machine,
+                        slot: p.slot,
+                    },
+                }
+            } else {
                 Action::Install {
                     mount: Mount {
                         machine_id: p.machine,
-                        slot: p.slot,
+                        slot: p.slot.context("specify --slot to install a spare")?,
+                    },
+                }
+            };
+            api.change(p.change, action).await
+        }
+        Command::AssignSlot { placement: p } => {
+            api.change(
+                p.change,
+                Action::AssignSlot {
+                    mount: Mount {
+                        machine_id: p.machine,
+                        slot: p.slot.context("specify --slot")?,
                     },
                 },
             )
             .await
         }
-        Command::Remove(p) => {
+        Command::Remove {
+            placement: p,
+            unslotted,
+        } => {
+            ensure!(
+                p.slot.is_some() || unslotted,
+                "specify --slot or --unslotted"
+            );
             api.change(
                 p.change,
                 Action::Remove {
-                    mount: Mount {
+                    mount: Location {
                         machine_id: p.machine,
                         slot: p.slot,
                     },

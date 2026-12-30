@@ -56,6 +56,17 @@ Removing or reporting a broken piece works even after unenrollment. Reinstating
 it requires a current enrollment. Observations never move stock. The inventory
 cursor does not advance when a controller changes state.
 
+A machine-only observation is a real piece, not a fake pocket. The unslotted
+table holds at most one pending position per (machine, inventory record). A
+later assignment deletes it and claims a numbered position in one transaction.
+The snapshot, machine projection, change feed and counts include observations.
+Breaking or removing a pending piece targets its machine with no slot, never a
+wildcard. An observation is not a receipt confirmation. Neither it nor an
+assignment debits a bin. Serial cardinality includes both known and pending
+locations. A selected live tool may carry a type precondition checked against
+the current table, not the inventory revision. Cutter types do not belong to
+holders; disappearing numbers still require review for both.
+
 ## Consumers
 
 Use a separate read-only service credential for unattended clients. First

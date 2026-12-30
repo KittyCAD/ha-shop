@@ -13,10 +13,18 @@ credentials in Home Assistant.
   Filter by manufacturer, location, category and status. Add a bin of interchangeable
   pieces or an individual serialized asset.
 - **Machines** comes from [Haas Stats](https://github.com/KittyCAD/haas-stats).
-  Select a machine, then a reported tool number and **Pair inventory**. The
-  assembly drawing shows the holder and cutter together; dashed parts are
-  unpaired. It’s a schematic, not a fit check. Machines cannot be created or
-  edited here, including through the API or Ramp.
+  Select the machine and its reported tool number, then choose the part.
+  For a partially paired assembly, tap **Pair inventory** to add the missing
+  part. Dashed parts are unpaired. The schematic is not a fit check.
+  Machines cannot be created or edited here, including through the API or Ramp.
+- **Already installed** records one piece found on the machine. No spare is
+  deducted and a pending Ramp count stays pending. **Use 1 spare** instead moves
+  one available piece out of its bin. Either the holder or cutter can come first.
+- Only know the machine? Open the item, **Pair to machine**, select the machine
+  and leave the position blank. Confirm **Already installed**. Choose **Add
+  position** later, or pick this same tool from the reported number. This
+  locates the same piece without recording it twice. Undo corrects a mistake;
+  **Remove** means a real piece was returned to the bin.
 - Open an item and select **Report broken**. Choose a spare or the exact machine
   and slot. Only that piece moves to broken stock. Repair, discard, request a
   reorder or undo the latest operator change. The history remains intact.
@@ -43,7 +51,10 @@ ha-shop list --manufacturer 'LANG Technik'
 ha-shop machines
 # Example: Haas Stats reports tool 4 on mill-1.
 ha-shop add --id bit-6 --name '6 mm stub drill' --kind drill --quantity 4 --location 'A2'
-ha-shop install bit-6 --machine mill-1 --slot T04
+# Observe an installed piece without reducing the four spares.
+ha-shop install bit-6 --machine mill-1 --slot T04 --already-installed
+# Or omit --slot and use this later: ha-shop assign-slot bit-6 --machine mill-1 --slot T04
+# For a fresh install from counted stock, omit --already-installed.
 ha-shop tools mill-1
 ha-shop broke bit-6 --machine mill-1 --slot T04 --note 'Chipped edge'
 ha-shop history bit-6
@@ -76,7 +87,17 @@ for `POST /v1/inventory/bit-6/events`:
 }
 ```
 
-Omit `mount` for a spare. [Full contract](openapi/api.json) including product
+Omit `mount` for a spare. To record an existing placement, use
+`"action": "already_installed"` with that same mount. Omitting only its
+`slot` records one confirmed piece on the specified machine in `item.unslotted`.
+Use `assign_slot` with both fields to locate it. Only `install` debits a spare.
+For a live slot, include `"expected_tool":{"tool_type":"Drill"}` alongside
+`change` with the observed type (null if unknown). A changed or missing report
+requires review; a pocket move is fine. After checking the same physical
+cutter against a new type, send `confirm_slot` with the numbered mount and a
+non-null `expected_tool.tool_type`. This does not change the stock balance.
+
+[Full contract](openapi/api.json) including product
 dimensions, per-machine tools, atomic import review, and all stock actions.
 
 ## Development
