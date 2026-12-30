@@ -1,0 +1,92 @@
+# Shop
+
+Find the right drill, see which machine it is in and report a broken one without
+losing track of its holder. Shop is a local inventory service with a Home Assistant
+sidebar, JSON API and CLI. No controller writes, no automated orders and no finance
+credentials in Home Assistant.
+
+**[Install](ha-shop/DOCS.md)** · **[API](openapi/api.json)** · **[Ramp intake](docs/ramp.md)** · **[Architecture](docs/architecture.md)**
+
+## Using it
+
+- **Shop** in the HA sidebar lists cutters, holders, workholding, fixtures, machines
+  and supplies. Search by name, part, location, serial, machine or slot. Use
+  **Needs count**, **Broken** and **Low stock** to see what needs attention.
+- Add a bin of interchangeable pieces, or a single serialized asset. Use a matching
+  machine ID from your existing machine registry. A machine is a placement target,
+  not a source of inventory.
+- Open an item and select **Report broken**. Choose a spare or the exact machine
+  and slot. Only that piece moves to broken stock. Repair, discard, request a
+  reorder or undo the latest operator change. The history remains intact.
+- A purchase is not a count. Ramp lines first appear under **Needs count**.
+  Count only usable, unmounted pieces. Broken and installed pieces stay separate.
+
+### CLI
+
+Install the native binary from [Releases](https://github.com/KittyCAD/ha-shop/releases)
+or run `nix profile install github:KittyCAD/ha-shop#ha-shop`. Select the work
+instance explicitly. Set `HOME_ASSISTANT_URL` and inject `HOME_ASSISTANT_TOKEN`
+or `HOME_ASSISTANT_TOKEN_FILE` through your credential manager.
+
+```sh
+export SHOP_TRANSPORT=home-assistant
+ha-shop list
+ha-shop list --kind drill --available
+ha-shop list --manufacturer 'LANG Technik'
+ha-shop add --id mill-1 --name 'Mill 01' --kind machine
+ha-shop add --id bit-6 --name '6 mm stub drill' --kind drill --quantity 4 --location 'A2'
+ha-shop install bit-6 --machine mill-1 --slot T04
+ha-shop tools mill-1
+ha-shop broke bit-6 --machine mill-1 --slot T04 --note 'Chipped edge'
+ha-shop history bit-6
+ha-shop reorder bit-6
+ha-shop list --needs-count --json
+```
+
+The default native transport uses `SHOP_URL` and `SHOP_TOKEN` (or
+`SHOP_TOKEN_FILE`). It never falls back to HA credentials. Use HTTPS except
+on loopback. The table is for humans; `--json` includes stock revisions and the
+snapshot cursor. `create`, `revise` and `event` accept JSON on stdin or by
+`--input`. Pass `--revision` and `--key` to repeat a write unambiguously.
+
+### API
+
+An authenticated `GET /v1/inventory` returns a consistent snapshot. Save its
+cursor and page through `GET /v1/changes?after=…&limit=100` until `has_more`
+is false. For HA clients prepend `/api/ha_shop`. No Ramp account is required
+to use the inventory or to add an item by API.
+
+For a stock change, send a unique `Idempotency-Key` and the item's quoted
+revision from the ETag as `If-Match`. An identical retry returns the original
+result. A stale revision returns 412, not a second decrement. Example body
+for `POST /v1/inventory/bit-6/events`:
+
+```json
+{
+  "change": { "action": "break", "mount": { "machine_id": "mill-1", "slot": "T04" } },
+  "note": "Chipped edge"
+}
+```
+
+Omit `mount` for a spare. [Full contract](openapi/api.json) including product
+dimensions, per-machine tools, atomic import review, and all stock actions.
+
+## Development
+
+```sh
+nix develop
+just check
+just security
+just integration-zip
+```
+
+The Rust UI, Supervisor runtime and HA companion helpers pin the same tagged
+[HA App Kit](https://github.com/jessfraz/ha-app-kit) release. The integration
+archive is generated from tracked files and the locked Kit. The release checks
+start the real Rust service, drive the CLI and HA Core over HTTP, exercise the
+sidebar on regular Chrome, inspect SQLite query plans and smoke-test both Linux
+architectures. Run `just openapi` after API changes.
+
+Use fictional records in tests and examples. Never commit a live inventory,
+receipts, OCR exports, pairing files, tokens, controller addresses or backups.
+Keep runtime files and review batches outside the checkout.

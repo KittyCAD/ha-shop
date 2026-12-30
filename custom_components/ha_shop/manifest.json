@@ -1,0 +1,15 @@
+{
+  "domain": "ha_shop",
+  "name": "Shop",
+  "after_dependencies": ["hassio"],
+  "codeowners": ["@jessfraz"],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "panel_custom"],
+  "documentation": "https://github.com/KittyCAD/ha-shop",
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/KittyCAD/ha-shop/issues",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

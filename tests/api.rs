@@ -1,0 +1,176 @@
+use ha_shop::{
+    api::{self, Access, Context},
+    store::Store,
+};
+use reqwest::{
+    Client, StatusCode,
+    header::{CACHE_CONTROL, ETAG},
+};
+use serde_json::{Value, json};
+
+#[tokio::test]
+async fn roles_preconditions_content_boundaries_and_visibility() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("inventory.db"))
+        .await
+        .unwrap();
+    let local = "127.0.0.1:0".parse().unwrap();
+    assert!(api::start(local, Context::new(store.clone())).is_err());
+    let bridge = "ha-bridge-credential-integration-test";
+    let reader = "read-only-credential-integration-test";
+    let context = Context::new(store)
+        .with_token(bridge, Access::Bridge)
+        .unwrap()
+        .with_token(reader, Access::Reader)
+        .unwrap();
+    assert!(
+        context
+            .clone()
+            .with_token(reader, Access::Operator)
+            .is_err()
+    );
+    let server = api::start(local, context).unwrap();
+    let root = format!("http://{}", server.local_addr());
+    let inventory = format!("{root}/v1/inventory");
+    let client = Client::new();
+    for path in [
+        "/",
+        "/assets/shop.js",
+        "/assets/kit.js",
+        "/assets/shop.css",
+        "/assets/kit.css",
+        "/health",
+        "/openapi.json",
+    ] {
+        let response = client.get(format!("{root}{path}")).send().await.unwrap();
+        assert!(response.status().is_success());
+        let content = response.text().await.unwrap();
+        assert!(!content.is_empty() && !content.contains(bridge));
+    }
+    for path in [
+        "inventory",
+        "summary",
+        "system",
+        "products/example",
+        "machines/example/tools",
+        "changes",
+    ] {
+        let response = client
+            .get(format!("{root}/v1/{path}"))
+            .bearer_auth("loopback")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 401);
+    }
+    let request = json!({"id":"mill","product":{"id":"mill","name":"Sample mill","kind":"machine"},"quantity":1});
+    let add = || client.post(&inventory).bearer_auth(bridge).json(&request);
+    assert_eq!(
+        add()
+            .header("idempotency-key", "a")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        add()
+            .header("x-shop-actor", "ha:op")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    let added = add()
+        .header("x-shop-actor", "ha:op")
+        .header("idempotency-key", "a")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 200);
+    assert_eq!(added.headers()[ETAG], "\"1\"");
+    assert_eq!(added.headers()[CACHE_CONTROL], "no-store");
+    let denied = client
+        .post(format!("{root}/v1/imports/preview"))
+        .bearer_auth(reader)
+        .json(&json!({"lines":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 403);
+    let summary = client
+        .get(format!("{root}/v1/summary"))
+        .bearer_auth(reader)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(summary["records"], 1);
+    let events = format!("{inventory}/mill/events");
+    let post = || {
+        client
+            .post(&events)
+            .bearer_auth(bridge)
+            .header("x-shop-actor", "ha:op")
+            .header("idempotency-key", "b")
+    };
+    let invalid = post()
+        .header("if-match", "\"1\"")
+        .json(&json!({"change":{"action":"break","amount":10}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(invalid.status().is_client_error());
+    let mutating = || post().json(&json!({"change":{"action":"break"}}));
+    assert_eq!(
+        mutating().send().await.unwrap().status(),
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(
+        mutating()
+            .header("if-match", "\"2\"")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        mutating()
+            .header("if-match", "\"1\"")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let history = client
+        .get(&events)
+        .bearer_auth(reader)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(history["events"][1]["actor"], "ha:op");
+    assert_eq!(history["events"][1]["item"]["stock"]["broken"], 1);
+    server.close().await.unwrap();
+}
+
+#[test]
+fn generated_contract_matches_the_shipped_spec() {
+    let expected: Value = serde_json::from_str(include_str!("../openapi/api.json")).unwrap();
+    assert_eq!(api::openapi().unwrap(), expected);
+    assert_eq!(
+        expected["paths"]["/v1/inventory/{id}/events"]["post"]["parameters"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}

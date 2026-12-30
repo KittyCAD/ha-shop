@@ -1,0 +1,477 @@
+use super::*;
+use crate::{
+    model::{Details, Geometry, Mount},
+    ramp::RampLine,
+};
+use sqlx::{QueryBuilder, Row, Sqlite};
+use tempfile::TempDir;
+
+async fn setup() -> (TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("shop.db")).await.unwrap();
+    (dir, store)
+}
+fn write(key: &str) -> Write<'_> {
+    Write {
+        actor: "operator",
+        key,
+    }
+}
+fn stock(id: &str, kind: Kind, n: u32) -> CreateItem {
+    CreateItem {
+        id: id.into(),
+        product: Product {
+            id: id.into(),
+            name: format!("Sample {id}"),
+            kind,
+            manufacturer: Some("Acme".into()),
+            part_number: Some(id.into()),
+            description: None,
+            geometry: Geometry::default(),
+            image_url: None,
+            manual_url: None,
+            step_url: None,
+            reorder_url: None,
+        },
+        details: Details::default(),
+        quantity: n,
+    }
+}
+fn change(action: Action) -> RecordEvent {
+    RecordEvent {
+        change: action,
+        note: None,
+    }
+}
+async fn act(store: &Store, item: &Item, key: &str, action: Action) -> Result<Item, Error> {
+    store
+        .record(write(key), &item.id, item.revision, &change(action))
+        .await
+}
+async fn create(store: &Store, id: &str, kind: Kind, n: u32) -> Item {
+    store.create(write(id), &stock(id, kind, n)).await.unwrap()
+}
+fn position(machine: &str, slot: &str) -> Mount {
+    Mount {
+        machine_id: machine.into(),
+        slot: slot.into(),
+    }
+}
+fn install(machine: &str, slot: &str) -> Action {
+    Action::Install {
+        mount: position(machine, slot),
+    }
+}
+fn broken() -> Action {
+    Action::Break { mount: None }
+}
+fn line(index: u32) -> RampLine {
+    RampLine {
+        source_key: crate::digest(index.to_string()),
+        name: "Spot drill".into(),
+        kind: Kind::SpotDrill,
+        manufacturer: Some("Acme".into()),
+        part_number: Some("SP-05".into()),
+        quantity: Some(5),
+        item_id: None,
+    }
+}
+
+#[tokio::test]
+async fn break_in_spindle_preserves_holder_and_spares_even_when_another_machine_is_down() {
+    let (_dir, store) = setup().await;
+    let mill = create(&store, "mill", Kind::Machine, 1).await;
+    let lathe = create(&store, "lathe", Kind::Machine, 1).await;
+    let drill = create(&store, "drill", Kind::Drill, 3).await;
+    let holder = create(&store, "holder", Kind::Holder, 1).await;
+    let drill = act(&store, &drill, "slot1", install("mill", "t07"))
+        .await
+        .unwrap();
+    let drill = act(&store, &drill, "slot2", install("lathe", "t08"))
+        .await
+        .unwrap();
+    let holder = act(&store, &holder, "hold", install("mill", "T07"))
+        .await
+        .unwrap();
+    let other = create(&store, "other", Kind::EndMill, 1).await;
+    assert!(matches!(
+        act(&store, &other, "busy", install("mill", "T07")).await,
+        Err(Conflict(_))
+    ));
+    assert!(matches!(
+        act(&store, &drill, "duplicate", install("mill", "T07")).await,
+        Err(Conflict(_))
+    ));
+    assert_eq!(store.get("other").await.unwrap(), other);
+    assert!(matches!(
+        act(&store, &mill, "close", Action::Retire).await,
+        Err(Conflict(_))
+    ));
+    act(&store, &lathe, "down", broken()).await.unwrap();
+    let failure = Action::Break {
+        mount: Some(position("mill", "T07")),
+    };
+    let changed = act(&store, &drill, "failure", failure.clone())
+        .await
+        .unwrap();
+    let event = store
+        .changes(Some("drill"), 0, 10)
+        .await
+        .unwrap()
+        .events
+        .pop()
+        .unwrap();
+    assert_eq!(changed.stock.available, 1);
+    assert_eq!(changed.stock.broken, 1);
+    assert_eq!(changed.mounts, vec![position("lathe", "T08")]);
+    assert_eq!(store.tools("mill").await.unwrap(), vec![holder]);
+    assert_eq!(event.action, "broken");
+    assert_eq!(
+        act(&store, &drill, "failure", failure).await.unwrap(),
+        changed
+    );
+    let replacement = act(&store, &other, "busy", install("mill", "T07"))
+        .await
+        .unwrap();
+    let undo = Action::Undo {
+        sequence: event.sequence,
+    };
+    assert!(matches!(
+        act(&store, &changed, "undo", undo.clone()).await,
+        Err(Conflict(_))
+    ));
+    act(
+        &store,
+        &replacement,
+        "out",
+        Action::Remove {
+            mount: position("mill", "T07"),
+        },
+    )
+    .await
+    .unwrap();
+    let restored = act(&store, &changed, "undo", undo).await.unwrap();
+    assert_eq!(restored.mounts, drill.mounts);
+    assert_eq!(restored.stock, drill.stock);
+    assert_eq!(restored.revision, drill.revision + 2);
+    assert_eq!(store.summary().await.unwrap().mounted, 3);
+}
+
+#[tokio::test]
+async fn concurrent_operators_only_decrement_once_and_durable_retries_replay_the_answer() {
+    let (dir, store) = setup().await;
+    let stock = create(&store, "stock", Kind::Drill, 1).await;
+    let (a, b) = tokio::join!(
+        act(&store, &stock, "a", broken()),
+        act(&store, &stock, "b", broken())
+    );
+    let (saved, key) = match (a, b) {
+        (Ok(item), Err(Revision)) => (item, "a"),
+        (Err(Revision), Ok(item)) => (item, "b"),
+        result => panic!("{result:?}"),
+    };
+    assert_eq!(saved.stock.broken, 1);
+    assert!(matches!(
+        act(&store, &saved, key, Action::Repair).await,
+        Err(Conflict(_))
+    ));
+    assert!(matches!(
+        act(&store, &saved, "again", broken()).await,
+        Err(Conflict(_))
+    ));
+    let repaired = act(&store, &saved, "repair", Action::Repair).await.unwrap();
+    let last = store.changes(None, 0, 2).await.unwrap();
+    assert!(last.has_more);
+    assert_eq!(last.next_cursor, 2);
+    assert!(matches!(
+        act(&store, &repaired, "stale", Action::Undo { sequence: 2 }).await,
+        Err(Conflict(_))
+    ));
+    store.close().await;
+    let reopened = Store::open(&dir.path().join("shop.db")).await.unwrap();
+    assert_eq!(act(&reopened, &stock, key, broken()).await.unwrap(), saved);
+    assert_eq!(reopened.get("stock").await.unwrap(), repaired);
+    let delta = reopened.changes(None, last.next_cursor, 5).await.unwrap();
+    assert_eq!(delta.events.len(), 1);
+    assert_eq!(delta.events[0].item, repaired);
+    assert!(!delta.has_more);
+}
+
+#[tokio::test]
+async fn shared_products_invalidate_every_stock_revision_and_keep_location_and_counts() {
+    let (_dir, store) = setup().await;
+    let mut first = stock("v", Kind::Vise, 1);
+    first.details.minimum = Some(2);
+    let a = store.create(write("a"), &first).await.unwrap();
+    first.id = "b".into();
+    first.details.location = Some("Drawer 3".into());
+    let b = store.create(write("b"), &first).await.unwrap();
+    let cursor = store.snapshot(&Filter::default()).await.unwrap().cursor;
+    let mut spec = a.product.clone();
+    spec.geometry.jaw_width_mm = Some(77.);
+    store.revise(write("edit"), &a.id, 1, &spec).await.unwrap();
+    assert_eq!(store.product("v").await.unwrap(), spec);
+    assert!(matches!(
+        act(&store, &b, "stale", Action::Repair).await,
+        Err(Revision)
+    ));
+    let delta = store.changes(None, cursor, 100).await.unwrap();
+    assert_eq!(delta.events.len(), 2);
+    assert!(
+        delta
+            .events
+            .iter()
+            .all(|e| e.action == "revised" && e.item.product == spec)
+    );
+    let rows = store
+        .snapshot(&Filter {
+            search: Some("drawer".into()),
+            ..Filter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.items.len(), 1);
+    let flagged = act(&store, &rows.items[0], "order", Action::Reorder)
+        .await
+        .unwrap();
+    assert_eq!(store.summary().await.unwrap().reorder_requests, 1);
+    let retired = act(&store, &flagged, "close", Action::Retire)
+        .await
+        .unwrap();
+    assert_eq!(store.summary().await.unwrap().records, 1);
+    assert!(matches!(
+        act(&store, &retired, "blocked", broken()).await,
+        Err(Conflict(_))
+    ));
+    let restored = act(&store, &retired, "back", Action::Restore)
+        .await
+        .unwrap();
+    act(&store, &restored, "done", Action::Resolve)
+        .await
+        .unwrap();
+    assert_eq!(store.summary().await.unwrap().reorder_requests, 0);
+    assert_eq!(store.summary().await.unwrap().low_stock, 2);
+}
+
+#[tokio::test]
+async fn preview_is_pure_and_review_is_bound_to_lines_matches_and_revisions() {
+    let (_dir, store) = setup().await;
+    let mut second = line(2);
+    second.manufacturer = Some("ACME".into());
+    second.quantity = None;
+    let batch = RampBatch {
+        lines: vec![line(1), second, line(1)],
+    };
+    let result = store.preview(&batch).await.unwrap();
+    assert_eq!(
+        result.lines.iter().map(|l| l.decision).collect::<Vec<_>>(),
+        [Decision::New, Decision::Match, Decision::Duplicate]
+    );
+    assert_eq!(store.snapshot(&Filter::default()).await.unwrap().cursor, 0);
+    let mut apply = Apply {
+        batch,
+        review: result.review.clone(),
+    };
+    apply.batch.lines[0].quantity = Some(9);
+    assert!(matches!(
+        store.import(write("import"), &apply).await,
+        Err(Conflict(_))
+    ));
+    assert_eq!(store.summary().await.unwrap().records, 0);
+    apply.batch.lines[0].quantity = Some(5);
+    let saved = store.import(write("import"), &apply).await.unwrap();
+    assert_eq!(
+        store.import(write("import"), &apply).await.unwrap().review,
+        saved.review
+    );
+    let duplicate = store.preview(&apply.batch).await.unwrap();
+    assert!(
+        duplicate
+            .lines
+            .iter()
+            .all(|l| l.decision == Decision::Duplicate)
+    );
+    let item = store.get(&saved.lines[0].item_id).await.unwrap();
+    assert_eq!(item.stock.available, 0);
+    assert_eq!(item.stock.pending, 5);
+    assert!(item.stock.needs_count);
+    assert!(matches!(
+        act(&store, &item, "break", broken()).await,
+        Err(Conflict(_))
+    ));
+    assert!(matches!(
+        act(&store, &item, "reverse", Action::Undo { sequence: 2 }).await,
+        Err(Conflict(_))
+    ));
+    let next = RampBatch {
+        lines: vec![line(3)],
+    };
+    let review = store.preview(&next).await.unwrap().review;
+    let counted = act(&store, &item, "confirm", Action::Count { quantity: 2 })
+        .await
+        .unwrap();
+    assert!(matches!(
+        store
+            .import(
+                write("changed"),
+                &Apply {
+                    batch: next,
+                    review
+                }
+            )
+            .await,
+        Err(Conflict(_))
+    ));
+    assert_eq!(counted.stock.available, 2);
+    assert!(!counted.stock.needs_count);
+    assert_eq!(counted.stock.pending, 0);
+    let mut conflict = line(1);
+    conflict.quantity = Some(1);
+    let next = RampBatch {
+        lines: vec![line(3), conflict],
+    };
+    let result = store.preview(&next).await.unwrap();
+    assert_eq!(result.lines[1].decision, Decision::Conflict);
+    assert!(matches!(
+        store
+            .import(
+                write("conflict"),
+                &Apply {
+                    batch: next,
+                    review: result.review
+                }
+            )
+            .await,
+        Err(Conflict(_))
+    ));
+    assert_eq!(store.get(&item.id).await.unwrap(), counted);
+}
+#[tokio::test]
+async fn do_not_guess_which_bin_matches_a_receipt() {
+    let (_dir, store) = setup().await;
+    let mut bin = stock("A", Kind::SpotDrill, 1);
+    bin.product.part_number = Some("SP-05".into());
+    store.create(write("a"), &bin).await.unwrap();
+    bin.id = "B".into();
+    store.create(write("b"), &bin).await.unwrap();
+    let mut batch = RampBatch {
+        lines: vec![line(7)],
+    };
+    assert_eq!(
+        store.preview(&batch).await.unwrap().lines[0].decision,
+        Decision::Conflict
+    );
+    batch.lines[0].item_id = Some("B".into());
+    let reviewed = store.preview(&batch).await.unwrap();
+    assert_eq!(reviewed.lines[0].decision, Decision::Match);
+    store
+        .import(
+            write("intake"),
+            &Apply {
+                batch,
+                review: reviewed.review,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.get("A").await.unwrap().stock.pending, 0);
+    assert_eq!(store.get("B").await.unwrap().stock.pending, 5);
+    assert_eq!(store.summary().await.unwrap().available, 2);
+}
+
+#[tokio::test]
+async fn malformed_and_unsafe_inputs_do_not_create_stock() {
+    let (_dir, store) = setup().await;
+    let mut item = stock("bad", Kind::Drill, 2);
+    item.details.serial = Some("SN0001".into());
+    assert!(matches!(
+        store.create(write("a"), &item).await,
+        Err(Invalid(_))
+    ));
+    item.quantity = 1;
+    item.product.image_url = Some("https://example.invalid/p?key=no".into());
+    assert!(matches!(
+        store.create(write("a"), &item).await,
+        Err(Invalid(_))
+    ));
+    item.product.image_url = None;
+    item.product.geometry.verified = true;
+    assert!(matches!(
+        store.create(write("a"), &item).await,
+        Err(Invalid(_))
+    ));
+    item.product.geometry.verified = false;
+    item.product.geometry.diameter_mm = Some(-2.);
+    assert!(matches!(
+        store.create(write("a"), &item).await,
+        Err(Invalid(_))
+    ));
+    assert_eq!(store.summary().await.unwrap().records, 0);
+}
+
+// Exercise actual prepared statements after ANALYZE. Full stock snapshots are
+// deliberately ordered scans; item lookups, histories and replay must use keys.
+#[tokio::test]
+async fn query_plans_on_representative_inventory() {
+    let (_dir, store) = setup().await;
+    let mut db = store.0.acquire().await.unwrap();
+    sqlx::raw_sql("
+        BEGIN;
+        WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<2000)
+          INSERT INTO products SELECT 'p'||n,'part'||n,json_object('name','Tool '||n) FROM series;
+        INSERT INTO inventory SELECT 'a'||id,id,1,json_object('available',4) FROM products;
+        INSERT INTO inventory SELECT 'b'||id,id,1,json_object('available',2) FROM products;
+        INSERT INTO mounts SELECT 'ap'||(1+rowid%10),'T'||rowid,'cutter', 'bp'||rowid FROM products WHERE rowid<=300;
+        WITH RECURSIVE history(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<10)
+          INSERT INTO events(item_id,actor,action,snapshot) SELECT i.id,'test','received',i.state FROM inventory i, history;
+        INSERT INTO ramp_lines SELECT 'line'||id,'v',id FROM inventory;
+        INSERT INTO operations SELECT 'operator',id,'v',state FROM inventory;
+        COMMIT;
+        ANALYZE;").execute(&mut *db).await.unwrap();
+    for (name, sql, expected) in [
+        ("item", SINGLE, "SEARCH i "),
+        ("snapshot", ALL, "SCAN i "),
+        ("placements", MOUNTED, "SEARCH mounts USING PRIMARY KEY"),
+        ("item history", HISTORY, "item_events"),
+        ("global feed", FEED, "INTEGER PRIMARY KEY"),
+        ("undo", LAST_TWO, "item_events"),
+        ("receipt", FIND_LINE, "sqlite_autoindex_ramp_lines"),
+        ("retry", REPLAY, "PRIMARY KEY"),
+        ("product", FIND_PRODUCT, "sqlite_autoindex_products"),
+        ("part", FIND_PART, "sqlite_autoindex_products"),
+        ("bins", STOCK_IDS, "product_stock"),
+        ("machine check", OCCUPIED, "PRIMARY KEY"),
+        ("current cursor", CURSOR, "SEARCH events"),
+        ("edit", EDIT_PRODUCT, "sqlite_autoindex_products"),
+        ("update", UPDATE_STOCK, "sqlite_autoindex_inventory"),
+        ("unmount", UNMOUNT, "PRIMARY KEY"),
+        ("health", READY, "SCAN inventory"),
+        ("save", SAVE_REPLAY, ""),
+        ("new product", ADD_PRODUCT, ""),
+        ("new stock", ADD_STOCK, ""),
+        ("install", MOUNT, ""),
+        ("append", APPEND, ""),
+        ("remember", REMEMBER_LINE, ""),
+    ] {
+        let mut statement = QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ");
+        statement.push(sql);
+        let plan = statement
+            .build()
+            .fetch_all(&mut *db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>("detail"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        println!("{name}: {plan}");
+        assert!(plan.contains(expected), "{name}: {plan}");
+        if [SINGLE, ALL, MOUNTED].contains(&sql) {
+            assert!(plan.contains("mounted_items"));
+            assert!(!plan.contains("TEMP B-TREE"), "{plan}");
+        }
+        if sql.starts_with("INSERT") {
+            assert!(!plan.contains("SCAN "));
+        }
+    }
+}

@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+image="${1:?image}"
+version="${2:-dev}"
+actual="$(docker run --rm "$image" --version)"
+if [[ "$version" != dev ]]; then test "$actual" = "shop-server $version"; fi
+export SHOP_TOKEN
+SHOP_TOKEN="$(openssl rand -hex 32)"
+container="$(docker run --detach --rm --publish 127.0.0.1::8080 --env SHOP_TOKEN "$image")"
+trap 'docker stop "$container" >/dev/null' EXIT
+address="http://$(docker port "$container" 8080/tcp)"
+curl --retry 20 --retry-all-errors --retry-delay 1 --connect-timeout 2 \
+  --max-time 5 --fail --silent --show-error "$address/health"
+test "$(curl -s -o /dev/null -w '%{http_code}' "$address/v1/inventory")" = 401
+curl -fsS -H "Authorization: Bearer $SHOP_TOKEN" "$address/v1/summary" | jq -e '.records == 0'
+docker exec "$container" sh -c 'test "$(stat -c %u /data/shop.sqlite3)" = 10001'

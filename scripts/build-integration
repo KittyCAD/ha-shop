@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Package one locked app, Kit repair helper and sidebar (no untracked data)."""
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, default=Path("dist"))
+    parser.add_argument("--sync-brand", action="store_true")
+    args = parser.parse_args()
+    root = Path(__file__).resolve().parents[1]
+    integration = root / "custom_components/ha_shop"
+    packages = json.loads(
+        subprocess.check_output(
+            ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=root
+        )
+    )["packages"]
+    (helper,) = (pkg for pkg in packages if pkg["name"] == "ha-app-kit-ha")
+    (ui,) = (pkg for pkg in packages if pkg["name"] == "ha-app-ui")
+    kit = Path(helper["manifest_path"]).parent
+    ui_dir = Path(ui["manifest_path"]).parent / "src"
+    if args.sync_brand:
+        subprocess.run(
+            [
+                sys.executable,
+                str(kit / "brand.py"),
+                "--sync",
+                "--app",
+                "ha-shop",
+                "--integration",
+                str(integration),
+            ],
+            check=True,
+            cwd=root,
+        )
+        return
+    args.output.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=args.output) as work:
+        stage = Path(work).resolve()
+        subprocess.run(
+            [
+                sys.executable,
+                str(kit / "marketplace.py"),
+                "--root",
+                str(root),
+                "--check-brand",
+                "ha-shop",
+                "--frontend-kit",
+                "--output",
+                str(stage),
+            ],
+            check=True,
+            cwd=root,
+        )
+        archive = stage / "ha_shop.zip"
+        frontend = integration / "frontend"
+        frontend.mkdir(exist_ok=True)
+        with ZipFile(archive, "a") as bundle:
+            for name, asset in {
+                "kit.css": ui_dir / "style.css",
+                "shop.js": root / "web/shop.js",
+                "shop.css": root / "web/shop.css",
+            }.items():
+                if asset.is_symlink() or f"frontend/{name}" in bundle.namelist():
+                    raise SystemExit(f"Unexpected frontend asset: {name}")
+                info = ZipInfo(f"frontend/{name}", date_time=(2020, 1, 1, 0, 0, 0))
+                info.external_attr = 0o100644 << 16
+                info.compress_type = ZIP_DEFLATED
+                bundle.writestr(info, asset.read_bytes())
+                shutil.copyfile(asset, frontend / name)
+            shutil.copyfile(ui_dir / "index.js", frontend / "kit.js")
+        archive.replace(args.output / archive.name)
+
+
+if __name__ == "__main__":
+    main()

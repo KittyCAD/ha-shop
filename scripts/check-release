@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Check the versions and metadata we actually ship."""
+
+import json
+import os
+import sys
+import tomllib
+from pathlib import Path
+
+import yaml
+
+
+def read_json(path: str) -> dict:
+    return json.loads(Path(path).read_text())
+
+
+def main() -> None:
+    cargo = tomllib.loads(Path("Cargo.toml").read_text())
+    service = cargo["package"]["version"]
+    manifest = read_json("custom_components/ha_shop/manifest.json")
+    hacs = read_json("hacs.json")
+    addon = yaml.safe_load(Path("ha-shop/config.yaml").read_text())
+    pyproject = tomllib.loads(Path("pyproject.toml").read_text())
+    schema = read_json("openapi/api.json")
+    tag = (
+        os.environ.get("GITHUB_REF_NAME")
+        if os.getenv("GITHUB_REF_TYPE") == "tag"
+        else None
+    )
+    versions = {
+        manifest["version"],
+        addon["version"],
+        service,
+        schema["info"]["version"],
+        pyproject["project"]["version"],
+    }
+    if len(versions) != 1 or (tag and tag != f"v{service}"):
+        sys.exit("Service, CLI, API, HA App, companion and tag versions must agree")
+    if hacs["filename"] != "ha_shop.zip" or not hacs["zip_release"]:
+        sys.exit("The companion ZIP must be the Marketplace release asset")
+    if manifest["domain"] != "ha_shop" or addon["discovery"] != [manifest["domain"]]:
+        sys.exit("Supervisor and companion discovery domains differ")
+    if read_json("custom_components/ha_shop/strings.json") != read_json(
+        "custom_components/ha_shop/translations/en.json"
+    ):
+        sys.exit("English translations differ")
+    versions_by_crate = {
+        pkg["name"]: pkg["source"]
+        for pkg in tomllib.loads(Path("Cargo.lock").read_text())["package"]
+        if pkg["name"] in {"ha-app-ui", "ha-app-kit-ha", "ha-app-kit-runtime"}
+    }
+    if len(versions_by_crate) != 3 or len(set(versions_by_crate.values())) != 1:
+        sys.exit("Pin all three HA App Kit crates to the same release")
+
+
+if __name__ == "__main__":
+    main()

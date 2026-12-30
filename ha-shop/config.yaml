@@ -1,0 +1,25 @@
+name: Shop
+version: "0.1.0"
+slug: ha_shop
+description: Local tooling, workholding and machine inventory
+url: https://github.com/KittyCAD/ha-shop
+arch:
+  - amd64
+  - aarch64
+image: ghcr.io/kittycad/ha-shop
+startup: application
+boot: auto
+backup: cold
+init: false
+panel_icon: mdi:package-variant-closed
+ports:
+  8080/tcp: null
+ports_description:
+  8080/tcp: Authenticated Shop API. The companion needs no published port.
+environment:
+  SHOP_BIND: "0.0.0.0:8080"
+  SHOP_DATABASE: /data/shop.sqlite3
+discovery:
+  - ha_shop
+options: {}
+schema: {}

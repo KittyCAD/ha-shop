@@ -1,0 +1,121 @@
+"""Authenticated inventory API for Shop's sidebar, CLI and other HA clients."""
+
+import re
+from urllib.parse import urlencode
+
+from aiohttp import web
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.http import HomeAssistantView
+
+from ._app_kit.transport import ResponseTooLarge, read_bounded
+from .client import ShopError
+from .const import DOMAIN, ID_PATTERN, MAX_REQUEST_BYTES
+from .coordinator import loaded
+
+_ID = ID_PATTERN
+_PAGE = {"after", "limit"}
+_FILTER = {
+    "search",
+    "kind",
+    "manufacturer",
+    "available",
+    "needs_count",
+    "include_retired",
+}
+_ROUTES = (
+    (re.compile("system|summary"), {"GET"}, set()),
+    (re.compile("inventory"), {"GET", "POST"}, _FILTER),
+    (re.compile(rf"(?:inventory|products)/{_ID}"), {"GET"}, set()),
+    (re.compile(rf"inventory/{_ID}/product"), {"PUT"}, set()),
+    (re.compile(rf"machines/{_ID}/tools"), {"GET"}, set()),
+    (re.compile(rf"inventory/{_ID}/events"), {"GET", "POST"}, _PAGE),
+    (re.compile("changes"), {"GET"}, _PAGE),
+    (re.compile("imports(?:/preview)?"), {"POST"}, set()),
+)
+
+
+class ShopView(HomeAssistantView):
+    """No catch-all forwarding, external destinations or client-supplied actors."""
+
+    url = f"/api/{DOMAIN}/v1/{{path:.*}}"
+    name = f"api:{DOMAIN}:v1"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self._hass = hass
+
+    async def _request(self, request: web.Request, path: str) -> web.Response:
+        route = next((r for r in _ROUTES if r[0].fullmatch(path)), None)
+        if route is None:
+            raise web.HTTPNotFound
+        _, methods, query = route
+        method = request.method
+        if method not in ("GET", "POST", "PUT") or method not in methods:
+            raise web.HTTPMethodNotAllowed(request.method, methods)
+        write = request.method != "GET"
+        if (
+            len(request.query_string) > 4096
+            or (write and request.query)
+            or request.query.keys() - query
+            or len(request.query) != len(set(request.query))
+        ):
+            raise web.HTTPBadRequest(reason="Unsupported Shop query")
+        coordinator = loaded(self._hass)
+        if coordinator is None:
+            raise web.HTTPServiceUnavailable
+        user = request["hass_user"]
+        if not coordinator.permitted(user, write=write):
+            raise web.HTTPForbidden
+        if write and request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType
+        if not write and request.can_read_body:
+            raise web.HTTPBadRequest
+        if (request.content_length or 0) > MAX_REQUEST_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_REQUEST_BYTES, actual_size=request.content_length or 0
+            )
+        try:
+            data = (
+                await read_bounded(request.content, MAX_REQUEST_BYTES)
+                if write
+                else None
+            )
+        except ResponseTooLarge:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_REQUEST_BYTES, actual_size=MAX_REQUEST_BYTES + 1
+            ) from None
+        suffix = "?" + urlencode(list(request.query.items())) if request.query else ""
+        headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+        try:
+            result = await coordinator.client.request(
+                method,
+                f"/v1/{path}{suffix}",
+                body=data,
+                principal=user.id,
+                key=request.headers.get("Idempotency-Key"),
+                revision=request.headers.get("If-Match"),
+            )
+        except ShopError:
+            raise web.HTTPBadGateway(reason="Unable to reach Shop") from None
+        if result.etag:
+            headers["ETag"] = result.etag
+        if path == "system" and result.status == 200:
+            return web.json_response(
+                {
+                    "version": coordinator.data.version,
+                    "access": "operator"
+                    if coordinator.permitted(user, write=True)
+                    else "reader",
+                },
+                headers=headers,
+            )
+        if write and result.status == 200 and path != "imports/preview":
+            self._hass.async_create_task(coordinator.async_request_refresh())
+        return web.Response(
+            body=result.data,
+            content_type="application/json",
+            status=result.status,
+            headers=headers,
+        )
+
+    get = post = put = _request

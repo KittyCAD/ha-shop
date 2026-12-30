@@ -1,0 +1,109 @@
+name: Shop
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shop-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: API, CLI, HA and sidebar
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: uv sync --frozen
+      - run: uv run --frozen python scripts/check-public-tree
+      - run: uv run --frozen python scripts/check-release
+      - run: shellcheck scripts/container-smoke docker-entrypoint.sh
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-features
+      - run: cargo build --locked
+      - run: target/debug/shop-server --openapi target/current-api.json && diff -u openapi/api.json target/current-api.json
+      - name: Build and test the actual Marketplace ZIP
+        run: |
+          uv run --frozen python scripts/build-integration
+          git diff --exit-code -- custom_components
+          mv custom_components/ha_shop "$RUNNER_TEMP/ha_shop"
+          uv run --frozen python -m zipfile -e dist/ha_shop.zip custom_components/ha_shop
+          uv run --frozen ruff check custom_components tests_ha tests_frontend scripts
+          uv run --frozen ruff format --check custom_components tests_ha tests_frontend scripts
+          uv run --frozen ty check --error-on-warning custom_components tests_ha tests_frontend
+          uv run --frozen pytest -q tests_ha
+      - name: Check responsive behavior with the runner's Google Chrome
+        run: |
+          google-chrome --version
+          uv run --frozen pytest -q tests_frontend
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: shop-ui
+          path: artifacts/ui/
+          retention-days: 5
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: companion
+          path: dist/ha_shop.zip
+          if-no-files-found: error
+
+  binaries:
+    name: Native binaries
+    uses: ./.github/workflows/cli.yml
+
+  image:
+    name: Release image
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'KittyCAD/ha-shop'
+    uses: ./.github/workflows/docker-image.yml
+    permissions:
+      contents: read
+      packages: write
+
+  publish:
+    name: Release
+    runs-on: ubuntu-24.04
+    needs: [check, binaries, image]
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'KittyCAD/ha-shop'
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: companion
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          path: release
+          merge-multiple: true
+      - name: Publish checked assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          cd release
+          sha256sum -c -- *.sha256
+          sha256sum ha_shop.zip > ha_shop.zip.sha256
+          gh release create "$GITHUB_REF_NAME" ./* --verify-tag --repo "$REPOSITORY" \
+            --title "Shop $GITHUB_REF_NAME" \
+            --notes "Home Assistant inventory for tooling, workholding and machines. The companion is ha_shop.zip. Native archives include ha-shop and shop-server."

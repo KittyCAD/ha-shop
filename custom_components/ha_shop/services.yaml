@@ -1,0 +1,23 @@
+report_broken:
+  fields:
+    item_id:
+      required: true
+      example: drill-6
+      selector:
+        text:
+    machine_id:
+      example: mill-1
+      selector:
+        text:
+    slot:
+      example: T04
+      selector:
+        text:
+    revision:
+      selector:
+        number:
+          min: 1
+          mode: box
+    note:
+      selector:
+        text:

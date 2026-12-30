@@ -1,0 +1,82 @@
+# Install Shop
+
+Use a matching release of the Rust service and Home Assistant companion.
+The companion supplies the **Shop** sidebar. The service stores inventory.
+The Ramp CLI runs separately on an operator's computer, never inside HA.
+
+## Home Assistant with Supervisor
+
+1. Add `https://github.com/KittyCAD/ha-shop` to the app store, install **Shop**
+   and start it. Leave its network port unpublished.
+2. Install the matching Shop companion from Marketplace as a custom
+   integration, or extract the release's `ha_shop.zip` under
+   `config/custom_components/ha_shop/`. Restart Core.
+3. In **Settings → Devices & services**, confirm the discovered Shop service.
+   If it has not appeared, choose **Add integration → Shop → Connect the Home
+   Assistant app**. The app exchanges its pairing credential through Supervisor.
+4. Open **Shop**. Grant inventory read and control permissions only to the
+   people who should have those capabilities. The **Inventory records**
+   sensor is the permission anchor. Its entity ID may be renamed.
+
+Use protected cold backups of the app's private data. Do not put credentials
+in your dashboard, Lovelace YAML, frontend URLs or app options.
+
+## Standalone
+
+The release archive for your platform includes `shop-server` and `ha-shop`.
+Run the service as an unprivileged user with a private data directory.
+The listener defaults to `127.0.0.1:8080`. Pass separate credentials via files
+injected from your secret manager. Generate independent, high-entropy tokens
+(at least 32 visible ASCII characters each).
+
+```sh
+umask 077
+shop-server --database /var/lib/shop/inventory.sqlite3 \
+  --bridge-token-file /run/secrets/shop-bridge \
+  --token-file /run/secrets/shop-operator \
+  --read-token-file /run/secrets/shop-reader
+```
+
+Only configure the roles you need. A bridge token is exclusively for HA.
+For the standalone UI, open the service origin and use an operator or reader
+credential. It is kept in page memory only. Use an authenticated TLS proxy
+for non-loopback access. Protect the service origin and never share it over
+unencrypted public networks.
+
+Install the companion ZIP as above, then choose **Connect a standalone service**.
+Supply the origin as reachable from Core and the bridge credential.
+For an isolated, same-pod deployment, bind the sidecar to `127.0.0.1:8081`,
+mount the same private ephemeral file at `/run/ha-shop/bridge` for both
+processes and pass the file via `SHOP_BRIDGE_TOKEN_FILE`. Add this opt-in to
+Core's configuration instead of linking manually:
+
+```yaml
+ha_shop:
+  sidecar: true
+```
+
+This creates one native config entry on startup. It never overwrites an
+existing entry. No pairing material is copied into the YAML or the entry.
+A fresh credential may be generated in memory for each pod. The database must
+be persistent; the bridge file should not be.
+
+## Report a broken piece
+
+Open a record, select **Report broken**, then choose the spare or machine
+position and confirm. From a signed-in dashboard, call the HA action:
+
+```yaml
+action: ha_shop.report_broken
+data:
+  item_id: bit-6
+  machine_id: mill-1
+  slot: T04
+  note: Chipped cutting edge
+```
+
+Omit both placement fields for a spare. The action checks the authenticated
+HA user's control permission, not a name supplied in the request. No action
+writes to a machine or places a purchase order.
+
+For bulk receipts, use [reviewed Ramp intake](../docs/ramp.md). For other
+sources, use manual entry or the [API](../openapi/api.json).

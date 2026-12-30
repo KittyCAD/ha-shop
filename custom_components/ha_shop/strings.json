@@ -1,0 +1,157 @@
+{
+  "title": "Shop",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Shop",
+        "menu_options": {
+          "app": "Connect the Home Assistant app",
+          "standalone": "Connect a standalone service"
+        }
+      },
+      "app": {
+        "title": "Start the Shop app",
+        "description": "Install and start Shop in Settings → Apps, then select Submit to find it. The custom integration must be installed and Home Assistant restarted first. Standalone installations can use the standalone service option instead."
+      },
+      "hassio_confirm": {
+        "title": "Connect the Shop app",
+        "description": "Connect this app to Home Assistant? Connection credentials are exchanged privately through Supervisor. No token setup is needed."
+      },
+      "standalone": {
+        "title": "Connect a standalone service",
+        "description": "Enter the service origin and its integration credential. These details are needed only when the service runs outside the Home Assistant app.",
+        "data": {
+          "backend_url": "Service URL",
+          "token": "API credential"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Reconnect the service",
+        "description": "Enter the service origin and replacement credential. Home Assistant app connections normally obtain their credentials automatically.",
+        "data": {
+          "backend_url": "Service URL",
+          "token": "API credential"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Cannot connect to the Shop service. Check that it is running and try again.",
+      "invalid_auth": "The service rejected its credential.",
+      "integration_required": "This app connection needs an integration credential. Use the credential supplied by the Shop app.",
+      "invalid_url": "Enter an HTTP or HTTPS origin without credentials, path, query, or fragment.",
+      "app_not_found": "The Shop app has not announced a connection. Install or start it, then try again.",
+      "supervisor_required": "This Home Assistant installation does not manage apps. Connect a standalone service instead.",
+      "supervisor_unavailable": "Cannot contact Home Assistant Supervisor. Try again after it is available.",
+      "multiple_apps": "Several Shop apps are available. Use the discovered integration card for the app you want."
+    },
+    "abort": {
+      "single_instance_allowed": "Only one Shop backend can be configured.",
+      "reauth_successful": "The service credential was updated.",
+      "invalid_discovery": "The app announced incomplete or invalid connection details. Restart or update the app and try again.",
+      "already_configured": "This Shop app is already connected.",
+      "unique_id_mismatch": "This is a different app from the existing connection."
+    }
+  },
+  "issues": {
+    "version_mismatch": {
+      "title": "Shop versions differ",
+      "fix_flow": {
+        "abort": {
+          "app_update_unavailable": "Update the app through Supervisor when a matching release becomes available.",
+          "external_app_update_required": "This app is managed outside Home Assistant. Update it in its deployment system to match the integration, then retry.",
+          "matching_release_unavailable": "The Marketplace does not offer a matching integration release yet.",
+          "entry_unavailable": "The integration entry has changed or is unavailable. Reopen the repair after it loads.",
+          "managed_update_unavailable": "Home Assistant could not find the matching managed update entities. Check the app and Marketplace installations.",
+          "update_in_progress": "An update or another version repair is already running. Try again when it finishes.",
+          "backup_not_configured": "Configure an encryption password and backup locations in Settings > System > Backups.",
+          "backup_failed": "Home Assistant could not verify a complete encrypted backup at every selected location.",
+          "update_failed": "The update did not complete. Check the app and Marketplace updates before trying again.",
+          "verify_failed": "Home Assistant could not verify both installed versions. Check the current app and integration versions.",
+          "restart_failed": "Home Assistant could not restart. Reopen the repair to try again.",
+          "restart_pending": "Home Assistant is already preparing to restart.",
+          "restart_requested": "Home Assistant is restarting. The repair clears after the loaded integration verifies matching versions."
+        },
+        "progress": {
+          "updating": "Creating and verifying the encrypted backup, then applying the selected changes."
+        },
+        "step": {
+          "init": {
+            "title": "Match the app and integration versions",
+            "description": "{app} is on {app_version}. The loaded integration is on {integration_version}. This repair brings both to {target_version}. Home Assistant first verifies a full encrypted backup at every selected backup location.",
+            "menu_options": {
+              "update_and_restart": "Back up, update, and restart",
+              "update_app": "Back up and update the app",
+              "restart": "Back up and restart Home Assistant"
+            }
+          },
+          "retry": {
+            "title": "Check the version repair again",
+            "description": "Refresh the app and integration update information to find a matching release.",
+            "submit": "Retry version check"
+          }
+        },
+        "error": {
+          "app_update_unavailable": "Update the app through Supervisor when a matching release becomes available.",
+          "external_app_update_required": "This app is managed outside Home Assistant. Update it in its deployment system to match the integration, then retry.",
+          "matching_release_unavailable": "The Marketplace does not offer a matching integration release yet.",
+          "managed_update_unavailable": "Home Assistant could not find the matching managed update entities. Check the app and Marketplace installations.",
+          "update_in_progress": "An update or another version repair is already running. Try again when it finishes.",
+          "verify_failed": "Home Assistant could not verify both installed versions. Check the current app and integration versions."
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "records": {
+        "name": "Inventory records"
+      },
+      "available": {
+        "name": "Available pieces"
+      },
+      "mounted": {
+        "name": "Mounted pieces"
+      },
+      "broken": {
+        "name": "Broken pieces"
+      },
+      "needs_count": {
+        "name": "Needs count"
+      },
+      "low_stock": {
+        "name": "Low stock"
+      },
+      "reorder_requests": {
+        "name": "Reorder requests"
+      }
+    }
+  },
+  "services": {
+    "report_broken": {
+      "name": "Report broken",
+      "description": "Mark one piece broken. A machine and slot identify a mounted piece instead of a spare.",
+      "fields": {
+        "item_id": {
+          "name": "Inventory ID",
+          "description": "The stable item ID from Shop."
+        },
+        "machine_id": {
+          "name": "Machine ID",
+          "description": "Only set for a mounted tool."
+        },
+        "slot": {
+          "name": "Slot",
+          "description": "The slot on the selected machine."
+        },
+        "revision": {
+          "name": "Revision",
+          "description": "Reject this change if the item has been modified."
+        },
+        "note": {
+          "name": "Note",
+          "description": "What happened?"
+        }
+      }
+    }
+  }
+}
