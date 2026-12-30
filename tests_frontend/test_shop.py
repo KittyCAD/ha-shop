@@ -329,17 +329,25 @@ async def test_manual_entry_deep_link_and_session_isolation(page: Page) -> None:
 
 
 @pytest.mark.parametrize(
-    "width,height", [(320, 720), (390, 844), (844, 390), (1280, 900)]
+    "width,height,from_bin",
+    [
+        (320, 720, True),
+        (390, 844, True),
+        (390, 844, False),
+        (844, 390, True),
+        (1280, 900, True),
+    ],
 )
 @pytest.mark.parametrize("theme", ["light", "dark"])
 async def test_live_slot_pairing_and_break(
-    page: Page, width: int, height: int, theme: Literal["light", "dark"]
+    page: Page, width: int, height: int, from_bin: bool, theme: Literal["light", "dark"]
 ) -> None:
     await page.set_viewport_size({"width": width, "height": height})
     await page.emulate_media(color_scheme=theme)
     folder = Path("artifacts/ui")
     await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
-    path = folder / f"{width}-{theme}"
+    suffix = "" if from_bin else "-found"
+    path = folder / f"{width}-{theme}{suffix}"
     await page.get_by_role("link", name="Machines", exact=True).click()
     await expect(page.get_by_role("button", name="Add item")).to_be_hidden()
     await page.get_by_role("link", name="Mill 01").click()
@@ -352,7 +360,8 @@ async def test_live_slot_pairing_and_break(
     await dialog.get_by_role("button", name="Pair inventory").click()
     await expect(dialog.get_by_role("option").first).to_contain_text("Carbide drill")
     await page.screenshot(path=f"{path}-cutters.png", animations="disabled")
-    await dialog.get_by_role("combobox").fill("DR-06")
+    if from_bin:
+        await dialog.get_by_role("combobox").fill("DR-06")
     await dialog.get_by_role("option", name="Carbide drill").click()
     await expect(
         dialog.get_by_role("img", name="T4 assembly schematic")
@@ -366,8 +375,14 @@ async def test_live_slot_pairing_and_break(
     assert abs(boxes[0]["y"] - boxes[1]["y"]) < 2, boxes
     assert await dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
     await expect(dialog.get_by_role("button", name="Already installed")).to_be_enabled()
-    await dialog.get_by_role("button", name="Use 1 spare", exact=True).click()
+    choice = "Use 1 spare" if from_bin else "Already installed"
+    await dialog.get_by_role("button", name=choice, exact=True).click()
     await expect(dialog).to_be_hidden()
+    await expect(
+        page.get_by_text(
+            "Used 1 spare" if from_bin else "Spares unchanged", exact=False
+        )
+    ).to_be_visible()
     await expect(slot).to_contain_text("Carbide drill")
     await page.screenshot(
         path=f"{path}-tools.png", animations="disabled", full_page=True
@@ -384,7 +399,8 @@ async def test_live_slot_pairing_and_break(
     )
     await page.screenshot(path=f"{path}-assembly.png", animations="disabled")
     await dialog.get_by_role("button", name="Report broken").click()
-    await expect(dialog.get_by_label("Which piece?")).to_have_value("0")
+    await expect(dialog.get_by_label("Which piece?")).to_have_count(0)
+    await expect(dialog.get_by_text("Mill 01 · T4", exact=True)).to_be_visible()
     await page.screenshot(path=f"{path}-mark-broken.png", animations="disabled")
     await dialog.get_by_role("button", name="Mark broken").click()
     await expect(dialog).to_be_hidden()
@@ -400,7 +416,7 @@ async def test_live_slot_pairing_and_break(
     await expect(page.locator("[data-slot]")).to_have_count(0)
     await page.get_by_role("link", name="Inventory", exact=True).click()
     await expect(page.get_by_role("link", name="Carbide drill")).to_contain_text(
-        "3 available"
+        "3 available" if from_bin else "4 available"
     )
     await expect(page.get_by_role("link", name="Carbide drill")).to_contain_text(
         "1 broken"
@@ -562,7 +578,15 @@ async def test_pair_counted_item_without_spending_or_moving_its_spares(
     await expect(dialog).to_be_hidden()
     await expect(row).to_contain_text("4 available")
     await expect(row).to_contain_text("Mill 01 · T4")
+    await page.get_by_role("searchbox").fill("Mill 01 T4")
+    await expect(row).to_be_visible()
     await row.click()
+    await dialog.get_by_role("button", name="Report broken").click()
+    which = dialog.get_by_label("Which piece?")
+    await expect(which).to_have_value("")
+    await expect(which).to_contain_text("Mill 01 · T4")
+    await expect(which).to_contain_text("Spare")
+    await dialog.get_by_role("button", name="Cancel").click()
     await dialog.get_by_role("button", name="Pair to machine").click()
     await dialog.get_by_role("combobox", name="Machine").select_option("mill")
     assert await dialog.locator('option[value="T4"]').count() == 0

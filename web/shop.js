@@ -145,7 +145,7 @@ function label(item) {
   const { product: p } = item;
   return join(kinds[p.kind], p.manufacturer, p.part_number);
 }
-function matches(item, search) {
+function matches(item, search, machines) {
   const p = item.product;
   const values = [
     item.id,
@@ -155,7 +155,7 @@ function matches(item, search) {
     p.description,
     item.stock.details.location,
     item.stock.details.serial,
-    ...positions(item).flatMap((m) => [m.machine_id, m.slot]),
+    ...positions(item).flatMap((m) => [m.machine_id, place(m, machines)]),
   ];
   const haystack = values.join(" ").toLocaleLowerCase();
   return search.split(/\s+/).every((word) => haystack.includes(word));
@@ -178,8 +178,12 @@ function partDetails(item) {
   );
 }
 
-function place(m) {
-  return m.machine_id + " / " + (m.slot ?? "Position pending");
+function place(position, machines = []) {
+  const machine = machines.find((m) => m.id === position.machine_id);
+  return join(
+    machine?.name || position.machine_id,
+    position.slot ?? "Position pending",
+  );
 }
 function uid() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
@@ -639,7 +643,7 @@ class ShopPanel extends HTMLElement {
         (!kind || i.product.kind === kind) &&
         (!maker || i.product.manufacturer === maker) &&
         (!location || i.stock.details.location === location) &&
-        matches(i, search),
+        matches(i, search, this.#fleet.machines),
     );
     const active = matched.filter((i) => !i.stock.retired);
     const subset = (id) => (id === "retired" ? matched : active);
@@ -1046,7 +1050,9 @@ class ShopPanel extends HTMLElement {
       label: "Matching inventory",
       search: (query) =>
         candidates
-          .filter((item) => matches(item, query.toLocaleLowerCase()))
+          .filter((item) =>
+            matches(item, query.toLocaleLowerCase(), this.#fleet.machines),
+          )
           .map((item) => ({
             id: item.id,
             label: item.product.name,
@@ -1599,7 +1605,7 @@ class ShopPanel extends HTMLElement {
         );
       }
       const ledger = el("ol", "kit-activity-feed");
-      function show(n) {
+      const show = (n) => {
         ledger.replaceChildren();
         for (const event of recent.slice(0, n)) {
           const row = el("li");
@@ -1628,13 +1634,15 @@ class ShopPanel extends HTMLElement {
                 s.broken ? s.broken + " broken" : "",
                 s.needs_count ? "Needs count" : "",
                 s.needs_count && s.pending ? s.pending + " purchased" : "",
-                ...positions(event.item).map(place),
+                ...positions(event.item).map((m) =>
+                  place(m, this.#fleet.machines),
+                ),
               ),
             ),
           );
           ledger.append(row);
         }
-      }
+      };
       section.append(ledger);
       show(5);
       if (recent.length > 5)
@@ -1907,7 +1915,9 @@ class ShopPanel extends HTMLElement {
       break: [
         "Report broken",
         "Mark broken",
-        "One piece moves to broken stock. The holder and other slots are unchanged.",
+        selectedPosition != null
+          ? "Only this cutter moves to broken stock. The holder stays in place."
+          : "Only the selected piece moves to broken stock.",
         "Marked one broken.",
       ],
       count: [
@@ -1979,20 +1989,33 @@ class ShopPanel extends HTMLElement {
         "Change reversed.",
       ],
     }[action];
+    // A slot already identifies one physical piece. Only ask which one
+    // from an inventory record that has more than one possible answer.
+    const pieces = Object.fromEntries(
+      mounts.map((m, i) => [String(i), place(m, this.#fleet.machines)]),
+    );
+    if (s.available && action === "break")
+      pieces.spare = join(
+        "Spare",
+        s.details.location,
+        s.available + " available",
+      );
+    const keys = Object.keys(pieces);
+    const fixed = selectedPosition ?? (keys.length === 1 ? keys[0] : null);
     const form = this.#sheet(
       title,
       save,
       () => (selectedPosition ? this.#showRoute() : this.#details(item)),
       (values) => {
         const change = { action };
-        if (["break", "remove"].includes(action))
-          change.mount =
-            values.position === "spare"
-              ? null
-              : {
-                  machine_id: mounts[Number(values.position)].machine_id,
-                  slot: mounts[Number(values.position)].slot,
-                };
+        if (["break", "remove"].includes(action)) {
+          const position = fixed ?? values.position;
+          if (position === "spare") change.mount = null;
+          else {
+            const { machine_id, slot } = mounts[Number(position)];
+            change.mount = { machine_id, slot };
+          }
+        }
         if (["receive", "count"].includes(action))
           change.quantity = Number(values.quantity);
         if (action === "update")
@@ -2030,23 +2053,13 @@ class ShopPanel extends HTMLElement {
       );
     }
     if (action === "remove" || action === "break") {
-      const positions = Object.fromEntries(
-        mounts.map((m, i) => [String(i), place(m)]),
-      );
-      if (s.available && action === "break")
-        positions.spare = join(
-          "Spare",
-          s.details.location,
-          s.available + " available",
-        );
-      const selected =
-        selectedPosition ??
-        (Object.keys(positions).length === 1 ? Object.keys(positions)[0] : "");
-      input(form, "position", "Which piece?", selected, {
-        choices: { "": "Select a piece", ...positions },
-        required: true,
-        full: true,
-      });
+      if (fixed != null) form.append(el("strong", "wide", pieces[fixed]));
+      else
+        input(form, "position", "Which piece?", "", {
+          choices: { "": "Select a piece", ...pieces },
+          required: true,
+          full: true,
+        });
     }
     if (action === "update") this.#stockFields(form, s.details);
     input(form, "note", "Note (optional)", null, { full: true, max: 500 });
