@@ -346,14 +346,23 @@ fn list_tools(id: &str, tools: &MachineTools) -> Result<()> {
             writeln!(out, "Position pending: {} ({})", item.product.name, item.id)?;
         }
         for p in &item.mounts {
-            if p.machine_id == id {
-                slots.entry(&p.slot).or_default().push(format!(
-                    "{}: {} ({})",
-                    item.product.kind.role()?,
-                    item.product.name,
-                    item.id
-                ));
+            if p.machine_id != id {
+                continue;
             }
+            let role = item.product.kind.role()?;
+            // Table positions and Haas tool numbers are independent namespaces.
+            if role == "fixture" {
+                writeln!(
+                    out,
+                    "Workholding at {}: {} ({})",
+                    p.slot, item.product.name, item.id
+                )?;
+                continue;
+            }
+            slots
+                .entry(&p.slot)
+                .or_default()
+                .push(format!("{role}: {} ({})", item.product.name, item.id));
         }
     }
     match reported {

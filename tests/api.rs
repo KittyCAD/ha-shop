@@ -227,6 +227,28 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
     server.close().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_check_uses_the_configured_listener_family() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("probe.db")).await.unwrap();
+    for (ip, wildcard) in [("127.0.0.1", "0.0.0.0"), ("[::1]", "[::]")] {
+        let context = Context::new(store.clone())
+            .with_token("probe-only-integration-test-reader", Access::Reader)
+            .unwrap();
+        let server = api::start(format!("{ip}:0").parse().unwrap(), context).unwrap();
+        for host in [ip, wildcard] {
+            let bind = format!("{host}:{}", server.local_addr().port());
+            let status = std::process::Command::new(env!("CARGO_BIN_EXE_shop-server"))
+                .env_clear()
+                .args(["--health-check", "--bind", &bind])
+                .status()
+                .unwrap();
+            assert!(status.success(), "health check failed for {bind}");
+        }
+        server.close().await.unwrap();
+    }
+}
+
 #[test]
 fn generated_contract_matches_the_shipped_spec() {
     let expected: Value = serde_json::from_str(include_str!("../openapi/api.json")).unwrap();

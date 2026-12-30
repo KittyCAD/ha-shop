@@ -147,6 +147,71 @@ async fn enroll_place_break_replay_and_undo() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn table_fixture_is_not_a_paired_tool_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = store(&dir).await;
+    shop.directory()
+        .from_bridge(
+            serde_json::from_value(json!({"machines":[{
+                "id":"mill","name":"Mill","available":true,
+                "tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+                         "tools":[{"tool_id":"4","pocket":0,"state":"active"}]}
+            }]}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let context = Context::new(shop)
+        .with_token(OP, Access::Operator)
+        .unwrap()
+        .with_token(READ, Access::Reader)
+        .unwrap();
+    let server = api::start("127.0.0.1:0".parse().unwrap(), context).unwrap();
+    let url = format!("http://{}", server.local_addr());
+    for (kind, name) in [("vise", "Fixture vise"), ("drill", "Stub drill")] {
+        invoke(
+            &url,
+            &["add", "--id", kind, "--kind", kind, "--name", name],
+            b"",
+        );
+        invoke(
+            &url,
+            &["install", kind, "--machine", "mill", "--slot", "4"],
+            b"",
+        );
+        let output = run(
+            cli()
+                .env("SHOP_URL", &url)
+                .env("SHOP_TOKEN", READ)
+                .args(["tools", "mill"]),
+            b"",
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let slot = text.lines().find(|line| line.starts_with("T4 ")).unwrap();
+        assert!(
+            slot.contains(if kind == "vise" {
+                "unpaired"
+            } else {
+                "Stub drill"
+            }),
+            "{text}"
+        );
+        assert!(!slot.contains("vise"));
+        let fixture = text
+            .lines()
+            .find(|line| line.contains("Fixture vise"))
+            .unwrap();
+        assert!(fixture.contains("T4") && !fixture.contains("active"));
+    }
+    server.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn imports_are_reviewed_and_not_usable_until_counted() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = Context::new(store(&dir).await)

@@ -682,6 +682,7 @@ async def embedded_panel(page: Page) -> None:
     """Load the HA panel element with the same temporary backend as standalone."""
     await page.evaluate(
         """token => {
+          history.replaceState(null, "", "/ha-shop");
           const panel = document.createElement("ha-shop-panel");
           panel.hass = {
             user: {id: "operator"},
@@ -696,6 +697,8 @@ async def embedded_panel(page: Page) -> None:
     )
     await expect(page.get_by_role("button", name="Toggle sidebar")).to_be_visible()
     await expect(page.get_by_role("link", name="Carbide drill")).to_be_visible()
+    inventory = page.get_by_role("link", name="Inventory", exact=True)
+    assert (await inventory.get_attribute("href") or "").endswith("/ha-shop")
 
 
 @pytest.mark.parametrize("code", [401, 403])
