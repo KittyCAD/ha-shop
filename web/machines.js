@@ -176,7 +176,9 @@ export function renderMachines(section, fleet, items, route, nav, canPair) {
         "placement",
         "manual-pair",
       );
-      pair.textContent = "Pair inventory";
+      pair.textContent = machine.tools?.length
+        ? "Tool number unknown?"
+        : "Pair inventory";
       section.append(pair);
     }
     if (pending.length) {

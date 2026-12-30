@@ -129,7 +129,7 @@
   "services": {
     "report_broken": {
       "name": "Report broken",
-      "description": "Mark one piece broken. A machine and slot identify a mounted piece instead of a spare.",
+      "description": "Mark one piece broken. For a mounted piece, choose the machine and either its slot or Position pending.",
       "fields": {
         "item_id": {
           "name": "Inventory ID",
@@ -142,6 +142,10 @@
         "slot": {
           "name": "Slot",
           "description": "The slot on the selected machine."
+        },
+        "unslotted": {
+          "name": "Position pending",
+          "description": "Target the piece recorded on this machine without a position. Leave Slot empty."
         },
         "revision": {
           "name": "Revision",

@@ -13,6 +13,9 @@ report_broken:
       example: T04
       selector:
         text:
+    unslotted:
+      selector:
+        boolean:
     revision:
       selector:
         number:

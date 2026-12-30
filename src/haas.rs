@@ -147,27 +147,36 @@ impl From<Enrollment> for Machine {
         let mut ambiguous = false;
         for entry in table.tools {
             let Some(n) = number(&entry.tool_id) else {
+                ambiguous = true;
                 continue;
             };
+            // An invalid second location still makes the first T number ambiguous.
+            let unique_number = seen.insert(n);
+            if !unique_number {
+                ambiguous = true;
+                rows.remove(&n);
+            }
             let (active, pocket) = match (entry.state, entry.pocket) {
                 (State::Active, Some(0)) => (true, None),
                 (State::InPocket, Some(p)) if p > 0 => (false, Some(p)),
-                _ => continue,
+                _ => {
+                    ambiguous = true;
+                    continue;
+                }
             };
             // Neither the first nor the last conflicting report can be trusted.
             // On a mill the spindle (pocket zero) is also a unique position.
-            let unique_number = seen.insert(n);
             let previous = if table.table_kind == TableKind::Mill {
                 mill_pockets.insert(pocket.unwrap_or_default(), n)
             } else {
                 None
             };
-            if !unique_number || previous.is_some() {
+            if let Some(other) = previous {
                 ambiguous = true;
-                rows.remove(&n);
-                if let Some(other) = previous {
-                    rows.remove(&other);
-                }
+                rows.remove(&other);
+                continue;
+            }
+            if !unique_number {
                 continue;
             }
             rows.insert(
@@ -489,11 +498,12 @@ mod tests {
             json!([
                 {"tool_id":"8","pocket":0,"state":"active"},
                 {"tool_id":"T08","pocket":1,"state":"in_pocket"},
-                {"tool_id":"10","pocket":-4,"state":"unknown"},
+                {"tool_id":"10","pocket":2,"state":"in_pocket"},
+                {"tool_id":"T010","pocket":-4,"state":"unknown"},
                 {"tool_id":"0","pocket":0,"state":"active"},
                 {"tool_id":"12","pocket":3,"state":"in_pocket","tool_type":"0"}
             ]),
-            5,
+            6,
             0,
             true,
         ))

@@ -639,9 +639,10 @@ async fn a_holder_does_not_inherit_the_last_cutters_type() {
 async fn serial_numbers_cannot_be_recorded_twice_for_one_product() {
     let (_dir, store) = setup().await;
     let mut first = stock("chuck", Kind::Holder, 0);
-    first.details.serial = Some("ABC123".into());
+    first.details.serial = Some("\u{a0}ABC123".into());
     store.create(write("one"), &first).await.unwrap();
     first.id = "second".into();
+    first.details.serial = Some("ABC123".into());
     assert!(matches!(
         store.create(write("two"), &first).await,
         Err(Conflict(_))

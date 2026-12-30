@@ -73,8 +73,8 @@ const MOUNTED: &str = "SELECT * FROM inventory_view WHERE id IN (
     SELECT item_id FROM unslotted WHERE machine_id=?1) ORDER BY id";
 const ADD_UNSLOTTED: &str = "INSERT INTO unslotted(machine_id,item_id) VALUES(?,?)";
 const DELETE_UNSLOTTED: &str = "DELETE FROM unslotted WHERE machine_id=? AND item_id=?";
-const SAME_SERIAL: &str = "SELECT 1 FROM inventory WHERE product_id=? AND id<>?
-    AND trim(json_extract(state,'$.details.serial'))=? LIMIT 1";
+const SAME_SERIAL: &str = "SELECT json_extract(state,'$.details.serial') FROM inventory
+    WHERE product_id=? AND id<>? AND json_extract(state,'$.details.serial') IS NOT NULL";
 const HISTORY: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE item_id=? AND sequence>? ORDER BY sequence LIMIT ?";
 const FEED: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE sequence>? ORDER BY sequence LIMIT ?";
 const LAST_TWO: &str = "SELECT sequence, occurred_at, actor, action, note, snapshot FROM events WHERE item_id=? ORDER BY sequence DESC LIMIT 2";
@@ -305,6 +305,7 @@ impl Store {
             if item.revision != revision {
                 return Err(Revision);
             }
+            let serial = item.stock.details.serial.clone();
             let mounts = item.mounts.clone();
             let unslotted = item.unslotted.clone();
             if body.expected_tool.is_some()
@@ -342,6 +343,13 @@ impl Store {
             } else {
                 item.apply(&body.change)?
             };
+            // An older deployment may have allowed duplicate serials. Never
+            // strand a broken piece or prevent a return while reconciling them.
+            if serial != item.stock.details.serial
+                || item.mounted() > mounts.len() + unslotted.len()
+            {
+                check_serial(db, &item).await?;
+            }
             if item.mounts != mounts || item.unslotted != unslotted {
                 let fleet = self.directory().snapshot().await;
                 set_unslotted(db, &item, &unslotted, &fleet).await?;
@@ -453,16 +461,15 @@ async fn product(db: &mut SqliteConnection, id: &str) -> Result<Option<Product>,
         .await?;
     Ok(value.as_deref().map(serde_json::from_str).transpose()?)
 }
-async fn validate_item(db: &mut SqliteConnection, item: &Item) -> Result<(), Error> {
-    item.validate()?;
+async fn check_serial(db: &mut SqliteConnection, item: &Item) -> Result<(), Error> {
     if let Some(serial) = &item.stock.details.serial
-        && sqlx::query(SAME_SERIAL)
+        && sqlx::query_scalar::<_, String>(SAME_SERIAL)
             .bind(&item.product.id)
             .bind(&item.id)
-            .bind(serial.trim())
-            .fetch_optional(db)
+            .fetch_all(db)
             .await?
-            .is_some()
+            .iter()
+            .any(|other| other.trim() == serial.trim())
     {
         return Err(Conflict(
             "this serial number already belongs to the same product",
@@ -471,7 +478,8 @@ async fn validate_item(db: &mut SqliteConnection, item: &Item) -> Result<(), Err
     Ok(())
 }
 async fn insert(db: &mut SqliteConnection, item: &Item) -> Result<(), Error> {
-    validate_item(db, item).await?;
+    item.validate()?;
+    check_serial(db, item).await?;
     let p = &item.product;
     if let Some(existing) = product(db, &p.id).await? {
         if existing != *p {
@@ -496,7 +504,7 @@ async fn insert(db: &mut SqliteConnection, item: &Item) -> Result<(), Error> {
     Ok(())
 }
 async fn update(db: &mut SqliteConnection, item: &mut Item) -> Result<(), Error> {
-    validate_item(db, item).await?;
+    item.validate()?;
     item.revision += 1;
     sqlx::query(UPDATE_STOCK)
         .bind(item.revision)

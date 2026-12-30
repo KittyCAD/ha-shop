@@ -17,6 +17,7 @@ _SCHEMA = vol.Schema(
         vol.Required("item_id"): _IDENTIFIER,
         vol.Optional("machine_id"): _IDENTIFIER,
         vol.Optional("slot"): _IDENTIFIER,
+        vol.Optional("unslotted"): cv.boolean,
         vol.Optional("note"): vol.All(cv.string, vol.Length(min=1, max=500)),
         vol.Optional("revision"): vol.All(vol.Coerce(int), vol.Range(min=1)),
     }
@@ -35,8 +36,11 @@ def register(hass: HomeAssistant) -> None:
             raise ServiceValidationError("Inventory control permission required")
         machine = call.data.get("machine_id")
         slot = call.data.get("slot")
-        if bool(machine) != bool(slot):
-            raise ServiceValidationError("Specify both the machine and slot")
+        unslotted = call.data.get("unslotted", False)
+        if bool(machine) != bool(slot or unslotted) or (slot and unslotted):
+            raise ServiceValidationError(
+                "For a mounted piece, specify the machine and either slot or unslotted"
+            )
         mount = {"machine_id": machine, "slot": slot} if machine else None
         payload = {
             "change": {"action": "break", "mount": mount},

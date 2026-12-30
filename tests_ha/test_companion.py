@@ -227,6 +227,12 @@ async def test_service_requires_a_person_and_honors_placement_and_revision(
         await report(Context())
     with pytest.raises(ServiceValidationError):
         await report(Context(user_id=user.id), machine_id="mill")
+    with pytest.raises(ServiceValidationError):
+        await report(Context(user_id=user.id), unslotted=True)
+    with pytest.raises(ServiceValidationError):
+        await report(
+            Context(user_id=user.id), machine_id="mill", slot="T4", unslotted=True
+        )
     await report(Context(user_id=user.id), note="Broken tip")
     with pytest.raises(ServiceValidationError):
         await report(Context(user_id=user.id), revision=1)
@@ -406,6 +412,14 @@ async def test_read_only_haas_feed_and_broken_slot(
     confirmed = await paired.json()
     assert confirmed["stock"]["available"] == 0 and confirmed["stock"]["needs_count"]
     assert confirmed["stock"]["pending"] == 4
+    extra = await client.post(
+        f"{PREFIX}/inventory/bit/events",
+        json={
+            "change": {"action": "already_installed", "mount": {"machine_id": "mill"}}
+        },
+        headers={"Idempotency-Key": "extra-bit", "If-Match": '"2"'},
+    )
+    assert extra.status == 200
     await hass.async_block_till_done()
     runtime.last_update_success = False
     await entry.runtime_data.async_refresh()
@@ -424,3 +438,14 @@ async def test_read_only_haas_feed_and_broken_slot(
     )
     still_mounted = await (await client.get(f"{PREFIX}/inventory/{holder}")).json()
     assert still_mounted == confirmed
+    assert bit["unslotted"] == ["mill"]
+    await hass.services.async_call(
+        DOMAIN,
+        "report_broken",
+        {"item_id": "bit", "machine_id": "mill", "unslotted": True},
+        blocking=True,
+        context=Context(user_id=user.id),
+    )
+    bit = await (await client.get(f"{PREFIX}/inventory/bit")).json()
+    assert bit["unslotted"] == []
+    assert bit["stock"]["available"] == 1 and bit["stock"]["broken"] == 2

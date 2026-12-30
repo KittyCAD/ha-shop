@@ -1013,6 +1013,7 @@ class ShopPanel extends HTMLElement {
             id: item.id,
             label: item.product.name,
             description: join(
+              item.product.kind === wanted ? "Matches Haas type" : "",
               partDetails(item),
               ambiguous.has(identity(item)) ? item.id : "",
               pending(item) ? "Position pending" : "",
@@ -1023,10 +1024,14 @@ class ShopPanel extends HTMLElement {
         if (!chosen) return;
         field.blur();
         parent.hidden = true;
-        onChoose(chosen, () => {
-          parent.hidden = false;
-          field.focus();
-        });
+        onChoose(
+          chosen,
+          () => {
+            parent.hidden = false;
+            field.focus();
+          },
+          ambiguous.has(identity(chosen)),
+        );
       },
     });
     // Put likely matches on screen without raising a phone keyboard.
@@ -1101,11 +1106,6 @@ class ShopPanel extends HTMLElement {
     let target = machine;
     let position = slot;
     let primary;
-    const back = () => {
-      if (item && this.#route.startsWith("/item/")) this.#details(item);
-      else if (slot?.cutter || slot?.holder) this.#slot(machine, slot);
-      else this.#dismiss();
-    };
     const form = this.#sheet(
       machine && item
         ? "Add position"
@@ -1113,7 +1113,7 @@ class ShopPanel extends HTMLElement {
           ? "Pair to machine"
           : "Pair inventory",
       "Already installed",
-      back,
+      null,
       (_, choice) => {
         const action = choice === "install" ? "install" : primary;
         if (
@@ -1144,7 +1144,9 @@ class ShopPanel extends HTMLElement {
     );
     const actions = this.#get("bottom").querySelector(".actions");
     const submit = actions.querySelector('button[type="submit"]');
-    const cancel = actions.querySelector('button[type="button"]');
+    // Close is always in the heading. Never swap a Cancel touch target
+    // for a stock-decrementing one when a user picks a different item.
+    actions.classList.add("pairing-actions");
     const useSpare = el("button", "quiet", "Use 1 spare");
     useSpare.type = "submit";
     useSpare.value = "install";
@@ -1170,8 +1172,8 @@ class ShopPanel extends HTMLElement {
       effect.hidden = true;
       submit.disabled = true;
       useSpare.disabled = useSpare.hidden = true;
-      cancel.hidden = false;
       primary = null;
+      this.#get("bottom").hidden = !part || !target;
       if (!part || !target) return;
       const assigning = part.unslotted?.includes(target.id);
       const existing = canObserve(part);
@@ -1217,6 +1219,9 @@ class ShopPanel extends HTMLElement {
             ),
           );
       }
+      const current = part.mounts
+        .filter((m) => m.machine_id === target.id)
+        .map((m) => m.slot);
       const spare = numbered && part.stock.available > 0 && !assigning;
       if (assigning) {
         effect.textContent =
@@ -1226,21 +1231,25 @@ class ShopPanel extends HTMLElement {
       } else if (!existing) {
         effect.textContent =
           "This serial number is in stock. Pairing moves it to the machine.";
-      } else if (!numbered) {
+      } else if (!numbered && current.length) {
+        submit.textContent = "Record another piece";
         effect.textContent =
-          "Save the machine now and add the position later. Spares won’t change.";
+          "Already here: " +
+          current.join(", ") +
+          ". Only record another piece if it’s a separate tool. Spares won’t change.";
+      } else if (!numbered) {
+        effect.textContent = "Add the position later. Spares won’t change.";
       } else if (spare) {
         effect.textContent =
-          "Already installed keeps all " +
+          "Already installed leaves " +
           part.stock.available +
-          " spares in the bin.";
+          (part.stock.available === 1 ? " spare" : " spares") +
+          " in the bin.";
       } else {
-        effect.textContent =
-          "Records this piece on the machine. Spares won’t change.";
+        effect.textContent = "Spares won’t change.";
       }
       submit.disabled = !numbered && primary !== "already_installed";
       useSpare.hidden = useSpare.disabled = !(existing && spare);
-      cancel.hidden = !useSpare.hidden;
     };
     const choosePosition = () => {
       location.replaceChildren();
@@ -1259,11 +1268,11 @@ class ShopPanel extends HTMLElement {
         );
       show();
     };
-    const choosePart = (picked, reset) => {
+    const choosePart = (picked, reset, showId = false) => {
       part = picked;
       selection.hidden = false;
       selection.replaceChildren(el("strong", "", part.product.name));
-      const meta = partDetails(part);
+      const meta = join(partDetails(part), showId ? part.id : "");
       if (meta) selection.append(el("span", "equipment-card-meta", meta));
       if (reset) {
         const change = button("Change", () => {
@@ -1342,12 +1351,12 @@ class ShopPanel extends HTMLElement {
     body.append(counts);
     if (s.retired) body.append(createStatusBadge("Retired"));
     if (s.needs_count) {
-      const note = el("p", "warning");
+      const note = el("p", "secondary");
       note.textContent =
         (s.pending
           ? "Ramp: " + s.pending + " purchased."
           : "Ramp: quantity unknown.") +
-        " Count the usable spares in this bin. Purchases are not added to stock automatically.";
+        " Count only usable spares, not mounted pieces.";
       body.append(note);
     }
     if (s.reorder_requested)
@@ -1360,20 +1369,26 @@ class ShopPanel extends HTMLElement {
     if (writable) {
       if (s.retired) controls.append(action("Restore item", "restore", ""));
       else {
-        if (s.needs_count)
-          controls.append(action("Confirm count", "count", ""));
-        if (s.available || mounts.length)
-          controls.append(action("Report broken", "break", "report"));
-        if (s.broken) controls.append(action("Repair", "repair"));
-        if (
+        const pairable =
           (s.available || canObserve(item)) &&
           role(p.kind) &&
           this.#fleet.status === "current" &&
-          this.#fleet.machines.length
-        )
+          this.#fleet.machines.length;
+        if (pairable)
           controls.append(
-            button("Pair to machine", () => this.#pair({ item })),
+            button(
+              "Pair to machine",
+              () => this.#pair({ item }),
+              s.needs_count ? "" : "quiet",
+            ),
           );
+        if (s.needs_count)
+          controls.append(
+            action("Confirm count", "count", pairable ? "quiet" : ""),
+          );
+        if (s.available || mounts.length)
+          controls.append(action("Report broken", "break", "report"));
+        if (s.broken) controls.append(action("Repair", "repair"));
       }
       body.append(controls);
     }
@@ -1381,7 +1396,6 @@ class ShopPanel extends HTMLElement {
       ["Location", s.details.location || "Not set"],
       ["Serial number", s.details.serial],
       ["Minimum spares", s.details.minimum],
-      ["Inventory ID", item.id],
     ]);
     body.append(details);
     for (const mount of mounts) {
@@ -1468,7 +1482,10 @@ class ShopPanel extends HTMLElement {
       spec.append(button("Edit product", () => this.#editProduct(item)));
     body.append(spec);
     const tag = el("details", "kit-disclosure");
-    tag.append(el("summary", null, "Link and label"));
+    tag.append(
+      el("summary", null, "Link and label"),
+      facts([["Inventory ID", item.id]]),
+    );
     const url = this.#nav.url("/item/" + item.id).href;
     const permalink = el("a", "external", "Open item link");
     permalink.href = url;
@@ -1605,7 +1622,8 @@ class ShopPanel extends HTMLElement {
     const submit = el("button", destructive ? "danger" : "", submitText);
     submit.type = "submit";
     submit.setAttribute("form", "edit");
-    actions.append(cancel, submit);
+    if (back) actions.append(cancel);
+    actions.append(submit);
     footer.append(error, actions);
     footer.hidden = false;
     body.append(form);
@@ -1665,6 +1683,14 @@ class ShopPanel extends HTMLElement {
       // The committed response is authoritative even if the next refresh fails.
       this.#items = this.#items.filter((i) => i.id !== saved.id).concat(saved);
       this.#render();
+      if (
+        this.#route.startsWith("/item/") &&
+        this.#returnTo.startsWith("/machines/")
+      ) {
+        // An undo or break may have just emptied the source slot. Return to
+        // the machine, not a new picker obscuring the successful change.
+        this.#returnTo = this.#returnTo.split("/").slice(0, 3).join("/");
+      }
       if (this.#route !== "/") this.#dismiss();
       setNotice(
         this.#get("notice"),
