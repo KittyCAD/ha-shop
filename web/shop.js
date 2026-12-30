@@ -1159,7 +1159,7 @@ class ShopPanel extends HTMLElement {
     });
     const controls = el("div", "wide");
     const selection = el("div", "wide");
-    const location = el("div", "wide");
+    const location = el("div", "wide kit-action-with-hint");
     const preview = el("div", "wide");
     const effect = el("p", "wide secondary");
     effect.id = "pair-effect";
@@ -1310,7 +1310,12 @@ class ShopPanel extends HTMLElement {
         choices: {
           "": "Select a machine",
           ...Object.fromEntries(
-            machines.map((m) => [m.id, join(m.name, m.model)]),
+            machines.map((m) => [
+              m.id,
+              m.model && !m.name.toLowerCase().includes(m.model.toLowerCase())
+                ? join(m.name, m.model)
+                : m.name,
+            ]),
           ),
         },
         required: true,

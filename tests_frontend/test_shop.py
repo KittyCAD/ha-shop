@@ -349,14 +349,14 @@ async def test_live_slot_pairing_and_break(
     await expect(
         dialog.get_by_role("img", name="T4 assembly schematic")
     ).to_be_visible()
-    assert await dialog.locator(".dialog-footer button:visible").evaluate_all(
-        """buttons => {
-          const boxes = buttons.map(b => b.getBoundingClientRect());
-          return boxes.length === 2 && boxes.every(b =>
-            b.height >= 44 && Math.abs(b.y - boxes[0].y) < 2);
-        }"""
-    )
     await page.screenshot(path=f"{path}-pair.png", animations="disabled")
+    boxes = await dialog.locator(".dialog-footer button:visible").evaluate_all(
+        "buttons => buttons.map(b => b.getBoundingClientRect().toJSON())"
+    )
+    assert len(boxes) == 2, boxes
+    assert all(b["height"] >= 44 and b["width"] >= 44 for b in boxes), boxes
+    assert abs(boxes[0]["y"] - boxes[1]["y"]) < 2, boxes
+    assert await dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
     await expect(dialog.get_by_role("button", name="Already installed")).to_be_enabled()
     await dialog.get_by_role("button", name="Use 1 spare", exact=True).click()
     await expect(dialog).to_be_hidden()
