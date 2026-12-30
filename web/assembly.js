@@ -71,7 +71,7 @@ export function slotsFor(machine, items) {
       const now = slot.report?.tool_type;
       if (
         (!slot.report && machine.table_complete) ||
-        (key === "cutter" && before && now && before !== now)
+        (key === "cutter" && now && before !== now)
       ) {
         slot.review = true;
         if (before && now) slot.was = before;

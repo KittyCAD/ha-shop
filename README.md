@@ -93,7 +93,11 @@ Omit `mount` for a spare. To record an existing placement, use
 Use `assign_slot` with both fields to locate it. Only `install` debits a spare.
 For a live slot, include `"expected_tool":{"tool_type":"Drill"}` alongside
 `change` with the observed type (null if unknown). A changed or missing report
-requires review; a pocket move is fine. [Full contract](openapi/api.json) including product
+requires review; a pocket move is fine. After checking the same physical
+cutter against a new type, send `confirm_slot` with the numbered mount and a
+non-null `expected_tool.tool_type`. This does not change the stock balance.
+
+[Full contract](openapi/api.json) including product
 dimensions, per-machine tools, atomic import review, and all stock actions.
 
 ## Development

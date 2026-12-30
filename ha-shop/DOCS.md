@@ -83,6 +83,11 @@ unless you can read it at the machine. **Already installed** records a
 confirmed placement without inventing a slot. One piece per bin per machine
 can await a position at a time. Select **Add position** when known.
 
+If Haas later reports a type for an untyped cutter, or the type changes,
+the slot shows **Check pairing**. Inspect the physical tool. If it's still
+the same piece, select **Check cutter** and **Confirm cutter**. Only the
+reported type changes; the piece, holder and spare counts stay in place.
+
 **Undo last change** corrects a mistaken pairing without adding a spare.
 **Remove** physically returns a usable piece to the bin. Live reports never
 alter counts or write to the controller.

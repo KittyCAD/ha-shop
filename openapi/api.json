@@ -203,6 +203,26 @@
           },
           {
             "additionalProperties": false,
+            "description": "Check a saved cutter against a newly reported type without moving stock.",
+            "properties": {
+              "action": {
+                "enum": [
+                  "confirm_slot"
+                ],
+                "type": "string"
+              },
+              "mount": {
+                "$ref": "#/components/schemas/Mount"
+              }
+            },
+            "required": [
+              "action",
+              "mount"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
             "properties": {
               "action": {
                 "enum": [

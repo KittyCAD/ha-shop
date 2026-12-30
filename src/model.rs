@@ -212,6 +212,10 @@ pub enum Action {
     AssignSlot {
         mount: Mount,
     },
+    /// Check a saved cutter against a newly reported type without moving stock.
+    ConfirmSlot {
+        mount: Mount,
+    },
     Remove {
         mount: Location,
     },
@@ -514,6 +518,32 @@ impl Item {
             paired_type: None,
         });
         self.mounts.sort_by(|a, b| a.position.cmp(&b.position));
+    }
+
+    // The store rechecks this observation against the current Haas table
+    // inside the same write transaction before persisting the placement.
+    pub(crate) fn confirm_slot(
+        &mut self,
+        mount: &Mount,
+        expected: Option<&ExpectedTool>,
+    ) -> Result<(), Error> {
+        let position = mount.normalized()?;
+        if self.product.kind.role()? != "cutter" {
+            return Err(Invalid("only a cutter has a reported type"));
+        }
+        let current = expected
+            .and_then(|t| t.tool_type.as_ref())
+            .ok_or(Invalid("confirm the current Haas tool type"))?;
+        let placement = self
+            .mounts
+            .iter_mut()
+            .find(|m| m.position == position)
+            .ok_or(Conflict("cutter is not mounted here"))?;
+        if placement.paired_type.as_ref() == Some(current) {
+            return Err(Conflict("this cutter is already confirmed"));
+        }
+        placement.paired_type = Some(current.clone());
+        Ok(())
     }
 
     /// Apply to a private copy inside a write transaction. Undo needs the ledger.

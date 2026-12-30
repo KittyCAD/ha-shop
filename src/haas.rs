@@ -146,15 +146,14 @@ impl From<Enrollment> for Machine {
         let mut mill_pockets = BTreeMap::new();
         let mut ambiguous = false;
         for entry in table.tools {
-            let Some(n) = number(&entry.tool_id) else {
-                ambiguous = true;
-                continue;
-            };
+            let number = number(&entry.tool_id);
             // An invalid second location still makes the first T number ambiguous.
-            let unique_number = seen.insert(n);
+            let unique_number = number.is_some_and(|n| seen.insert(n));
             if !unique_number {
                 ambiguous = true;
-                rows.remove(&n);
+                if let Some(n) = number {
+                    rows.remove(&n);
+                }
             }
             let (active, pocket) = match (entry.state, entry.pocket) {
                 (State::Active, Some(0)) => (true, None),
@@ -167,18 +166,20 @@ impl From<Enrollment> for Machine {
             // Neither the first nor the last conflicting report can be trusted.
             // On a mill the spindle (pocket zero) is also a unique position.
             let previous = if table.table_kind == TableKind::Mill {
-                mill_pockets.insert(pocket.unwrap_or_default(), n)
+                mill_pockets.insert(pocket.unwrap_or_default(), number)
             } else {
                 None
             };
             if let Some(other) = previous {
                 ambiguous = true;
-                rows.remove(&other);
+                if let Some(n) = other {
+                    rows.remove(&n);
+                }
                 continue;
             }
-            if !unique_number {
+            let Some(n) = number.filter(|_| unique_number) else {
                 continue;
-            }
+            };
             rows.insert(
                 n,
                 Tool {
@@ -207,13 +208,7 @@ impl Machine {
     }
     fn changed(&self, p: &Placement, role: &str) -> bool {
         match self.reported(&p.slot) {
-            Some(t) => {
-                role == "cutter"
-                    && p.paired_type
-                        .as_ref()
-                        .zip(t.tool_type.as_ref())
-                        .is_some_and(|(a, b)| a != b)
-            }
+            Some(t) => role == "cutter" && t.tool_type.is_some() && t.tool_type != p.paired_type,
             None => self.table_complete,
         }
     }
@@ -538,6 +533,29 @@ mod tests {
             let tools = mill.tools.unwrap();
             assert_eq!(tools.len(), 1);
             assert_eq!(tools[0].slot, "T3");
+        }
+    }
+    #[tokio::test]
+    async fn a_malformed_mill_number_cannot_double_claim_a_pocket() {
+        for (first, second) in [("4", "0"), ("0", "4")] {
+            let mut data = sample(
+                json!([
+                    {"tool_id":first,"state":"in_pocket","pocket":2},
+                    {"tool_id":second,"state":"in_pocket","pocket":2},
+                    {"tool_id":"6","state":"in_pocket","pocket":3}
+                ]),
+                3,
+                0,
+                true,
+            );
+            data.machines[0].tools.as_mut().unwrap().table_kind = TableKind::Mill;
+            let directory = Directory::default();
+            directory.from_bridge(data).await.unwrap();
+            let machine = directory.snapshot().await.machines.remove(0);
+            assert!(!machine.table_complete);
+            let rows = machine.tools.unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].slot, "T6");
         }
     }
     #[tokio::test]

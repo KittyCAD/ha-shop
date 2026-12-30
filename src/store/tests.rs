@@ -842,3 +842,95 @@ async fn initial_pairing_keeps_the_same_physical_limits_and_undo_is_not_a_return
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn a_new_live_type_must_be_checked_against_an_offline_pairing() {
+    let (_dir, store) = setup().await;
+    let source = store.directory();
+    let report = |kind: &str, online: bool| {
+        serde_json::from_value(serde_json::json!({"machines":[{"id":"mill","name":"Example","available":online,"tools":{
+            "table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+            "tools":[{"tool_id":"7","pocket":3,"state":"in_pocket","tool_type":kind}]
+        }}]})).unwrap()
+    };
+    source.from_bridge(report("Drill", false)).await.unwrap();
+    let bit = create(&store, "bit", Kind::Drill, 2).await;
+    let placed = act(&store, &bit, "offline", install("mill", "T7"))
+        .await
+        .unwrap();
+    assert!(placed.mounts[0].paired_type.is_none());
+    source.from_bridge(report("Drill", true)).await.unwrap();
+    assert!(
+        store
+            .tools("mill")
+            .await
+            .unwrap()
+            .needs_review
+            .contains("T7")
+    );
+    let change = |kind: Option<&str>, slot: &str| -> RecordEvent {
+        serde_json::from_value(serde_json::json!({
+          "change":{"action":"confirm_slot","mount":{"machine_id":"mill","slot":slot}},
+          "expected_tool":{"tool_type":kind}
+        }))
+        .unwrap()
+    };
+    for event in [
+        change(None, "T7"),
+        change(Some("Tap"), "T7"),
+        change(Some("Drill"), "T8"),
+    ] {
+        assert!(
+            store
+                .record(write("check"), "bit", placed.revision, &event)
+                .await
+                .is_err()
+        );
+    }
+    let confirm = change(Some("Drill"), "T7");
+    source.from_bridge(report("Drill", false)).await.unwrap();
+    assert!(
+        store
+            .record(write("check"), "bit", placed.revision, &confirm)
+            .await
+            .is_err()
+    );
+    assert_eq!(store.get("bit").await.unwrap(), placed);
+    source.from_bridge(report("Drill", true)).await.unwrap();
+    let checked = store
+        .record(write("check"), "bit", placed.revision, &confirm)
+        .await
+        .unwrap();
+    assert_eq!(checked.stock, placed.stock);
+    assert_eq!(checked.mounts.len(), 1);
+    assert_eq!(checked.mounts[0].paired_type.as_deref(), Some("Drill"));
+    assert!(store.tools("mill").await.unwrap().needs_review.is_empty());
+    assert!(
+        store
+            .record(write("again"), "bit", checked.revision, &confirm)
+            .await
+            .is_err()
+    );
+    source.from_bridge(report("Tap", true)).await.unwrap();
+    assert!(
+        store
+            .tools("mill")
+            .await
+            .unwrap()
+            .needs_review
+            .contains("T7")
+    );
+    let reverted = act(&store, &checked, "undo-check", Action::Undo { sequence: 3 })
+        .await
+        .unwrap();
+    assert_eq!(reverted.mounts, placed.mounts);
+    assert_eq!(reverted.stock, placed.stock);
+    assert!(
+        store
+            .tools("mill")
+            .await
+            .unwrap()
+            .needs_review
+            .contains("T7")
+    );
+}

@@ -313,6 +313,7 @@ impl Store {
                     &body.change,
                     Action::Install { .. }
                         | Action::AssignSlot { .. }
+                        | Action::ConfirmSlot { .. }
                         | Action::AlreadyInstalled {
                             mount: model::Location { slot: Some(_), .. }
                         }
@@ -340,6 +341,9 @@ impl Store {
                 item.mounts = previous.mounts;
                 item.unslotted = previous.unslotted;
                 "undo"
+            } else if let Action::ConfirmSlot { mount } = &body.change {
+                item.confirm_slot(mount, body.expected_tool.as_ref())?;
+                "slot_confirmed"
             } else {
                 item.apply(&body.change)?
             };

@@ -128,6 +128,7 @@ const historyLabels = {
   installed: "Installed from spares",
   already_installed: "Recorded as already installed",
   slot_assigned: "Position confirmed",
+  slot_confirmed: "Cutter checked against Haas",
   removed: "Removed",
   discarded: "Discarded",
   moved: "Moved",
@@ -891,7 +892,9 @@ class ShopPanel extends HTMLElement {
             ? "Haas previously reported " +
                 slot.was +
                 ". Check the physical pairing."
-            : "Haas no longer reports this tool number. Check the physical pairing.",
+            : slot.report
+              ? "This cutter was paired without a live type. Check it against the Haas report."
+              : "Haas no longer reports this tool number. Check the physical pairing.",
         ),
       );
     const preview = el("div", "kit-preview illustration");
@@ -934,6 +937,14 @@ class ShopPanel extends HTMLElement {
         button("Pair inventory", () => this.#pair({ machine, slot }), ""),
       );
     if (slot.cutter) {
+      if (
+        this.#fleet.status === "current" &&
+        slot.review &&
+        slot.report?.tool_type
+      )
+        actions.append(
+          button("Check cutter", () => this.#checkCutter(machine, slot), ""),
+        );
       const index = slot.cutter.mounts.findIndex(
         (p) => p.machine_id === machine.id && p.slot === slot.slot,
       );
@@ -946,6 +957,34 @@ class ShopPanel extends HTMLElement {
       );
     }
     if (actions.childElementCount) body.append(actions);
+  }
+
+  #checkCutter(machine, slot) {
+    const mount = { machine_id: machine.id, slot: slot.slot };
+    const form = this.#sheet(
+      join(machine.name, slot.slot),
+      "Confirm cutter",
+      () => this.#slot(machine, slot),
+      () => ({
+        path: "inventory/" + slot.cutter.id + "/events",
+        revision: slot.cutter.revision,
+        pairing: true,
+        body: {
+          change: { action: "confirm_slot", mount },
+          expected_tool: { tool_type: slot.report.tool_type },
+        },
+        notice: join(machine.name, slot.slot, "Cutter confirmed") + ".",
+      }),
+    );
+    form.append(
+      el("strong", "wide", "Is this cutter still installed?"),
+      el("p", "wide", join(slot.cutter.product.name, partDetails(slot.cutter))),
+      el(
+        "p",
+        "wide secondary",
+        "Haas type: " + slot.report.tool_type + ". Spares won’t change.",
+      ),
+    );
   }
 
   #partPicker(parent, machine, slot, onChoose) {
@@ -1008,7 +1047,6 @@ class ShopPanel extends HTMLElement {
       search: (query) =>
         candidates
           .filter((item) => matches(item, query.toLocaleLowerCase()))
-          .slice(0, 50)
           .map((item) => ({
             id: item.id,
             label: item.product.name,
@@ -1026,9 +1064,10 @@ class ShopPanel extends HTMLElement {
         parent.hidden = true;
         onChoose(
           chosen,
-          () => {
+          (keyboard) => {
             parent.hidden = false;
-            field.focus();
+            if (keyboard) field.focus();
+            else picker.refresh();
           },
           ambiguous.has(identity(chosen)),
         );
@@ -1275,12 +1314,12 @@ class ShopPanel extends HTMLElement {
       const meta = join(partDetails(part), showId ? part.id : "");
       if (meta) selection.append(el("span", "equipment-card-meta", meta));
       if (reset) {
-        const change = button("Change", () => {
+        const change = button("Change", (event) => {
           part = null;
           selection.hidden = true;
           selection.replaceChildren();
           choosePosition();
-          reset();
+          reset(event.detail === 0);
         });
         change.setAttribute("aria-label", "Change tool");
         selection.append(change);
@@ -1585,13 +1624,10 @@ class ShopPanel extends HTMLElement {
               "p",
               "secondary",
               join(
-                s.available + " available",
+                s.needs_count && !s.available ? "" : s.available + " available",
                 s.broken ? s.broken + " broken" : "",
-                s.needs_count
-                  ? s.pending
-                    ? s.pending + " to count"
-                    : "Needs count"
-                  : "",
+                s.needs_count ? "Needs count" : "",
+                s.needs_count && s.pending ? s.pending + " purchased" : "",
                 ...positions(event.item).map(place),
               ),
             ),
