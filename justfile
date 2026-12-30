@@ -31,7 +31,7 @@ ha: integration-zip
 
 check: public-tree versions rust ha
     actionlint
-    shellcheck scripts/container-smoke docker-entrypoint.sh
+    shellcheck scripts/container-smoke ha-shop/docker-entrypoint.sh
 
 test: check
 
