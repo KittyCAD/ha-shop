@@ -45,10 +45,10 @@ jobs:
           git diff --exit-code -- custom_components
           mv custom_components/ha_shop "$RUNNER_TEMP/ha_shop"
           uv run --frozen python -m zipfile -e dist/ha_shop.zip custom_components/ha_shop
-          uv run --frozen ruff check custom_components tests_ha tests_frontend scripts
-          uv run --frozen ruff format --check custom_components tests_ha tests_frontend scripts
-          uv run --frozen ty check --error-on-warning custom_components tests_ha tests_frontend
-          uv run --frozen pytest -q tests_ha
+          uv run --frozen ruff check custom_components tests_ha tests_frontend scripts fusion tests_fusion
+          uv run --frozen ruff format --check custom_components tests_ha tests_frontend scripts fusion tests_fusion
+          uv run --frozen ty check --error-on-warning custom_components tests_ha tests_frontend fusion/ShopSync/sync.py tests_fusion
+          uv run --frozen pytest -q tests_ha tests_fusion
       - name: Check responsive behavior with the runner's Google Chrome
         run: |
           google-chrome --version

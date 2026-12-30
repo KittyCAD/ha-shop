@@ -5,7 +5,7 @@ losing track of its holder. Shop is a local inventory service with a Home Assist
 sidebar, JSON API and CLI. No controller writes, no automated orders and no finance
 credentials in Home Assistant.
 
-**[Install](ha-shop/DOCS.md)** · **[API](openapi/api.json)** · **[Ramp intake](docs/ramp.md)** · **[Architecture](docs/architecture.md)**
+**[Install](ha-shop/DOCS.md)** · **[API](openapi/api.json)** · **[Ramp intake](docs/ramp.md)** · **[Fusion add-in](fusion/)** · **[Architecture](docs/architecture.md)**
 
 ## Using it
 
@@ -22,6 +22,9 @@ credentials in Home Assistant.
   reorder or undo the latest operator change. The history remains intact.
 - A purchase is not a count. Ramp lines first appear under **Needs count**.
   Count only usable, unmounted pieces. Broken and installed pieces stay separate.
+- The optional [Fusion add-in](fusion/) syncs verified stock or paired assemblies
+  into its own local tool library. It uses reviewed Fusion definitions, not
+  guessed geometry, and never changes an open document.
 
 ### CLI
 

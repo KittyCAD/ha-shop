@@ -35,3 +35,6 @@ options.json
 /custom_components/ha_shop/frontend/
 /dist/
 /artifacts/
+/fusion/**/*.json
+bindings.json
+managed-*.json
