@@ -278,10 +278,9 @@ class ShopPanel extends HTMLElement {
         <p id="notice"></p>
         <p id="problem" role="alert" hidden></p>
         <nav id="views" hidden></nav>
-        <section id="inventory" aria-labelledby="inventory-title" hidden>
-          <h2 id="inventory-title">Inventory</h2>
+        <section id="inventory" aria-label="Inventory" hidden>
           <div id="equipment-tools" class="kit-filter-toolbar">
-            <div class="kit-filter-search"><label>Search<input id="search" type="search" placeholder="Name, part, location, or serial number" autocomplete="off"></label></div>
+            <div class="kit-filter-search"><label>Search inventory<input id="search" type="search" placeholder="Name, part, or location" autocomplete="off"></label></div>
             <details id="equipment-filters" class="kit-disclosure">
               <summary>Filters</summary>
               <div class="kit-filter-fields">
@@ -316,6 +315,7 @@ class ShopPanel extends HTMLElement {
       () => this.#nav.go("/new", { opener: add }),
       "",
     );
+    setButtonIcon(add, "add", "Add item");
     add.id = "add";
     add.hidden = true;
     const actions = [refresh, add];
@@ -366,6 +366,7 @@ class ShopPanel extends HTMLElement {
       clear: this.#get("clear"),
       onClear: () => this.#reset(false),
     });
+    this.#get("equipment-filters").open = false;
     setNotice(this.#get("notice"), "");
     const dialog = this.#get("dialog");
     this.#get("close").onclick = () => this.#dismiss();
@@ -636,7 +637,8 @@ class ShopPanel extends HTMLElement {
         glyph("other"),
         el("h2", null, added ? "No matching items" : "No inventory yet"),
       );
-      if (added) empty.append(button("Clear filters", () => this.#reset()));
+      if (added)
+        empty.append(button("Show all inventory", () => this.#reset()));
       else
         empty.append(
           el(
