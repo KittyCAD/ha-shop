@@ -67,6 +67,7 @@ def main() -> None:
             for name, asset in {
                 "kit.css": ui_dir / "style.css",
                 "assembly.js": root / "web/assembly.js",
+                "catalog.js": root / "web/catalog.js",
                 "machines.js": root / "web/machines.js",
                 "search.js": root / "web/search.js",
                 "shop.js": root / "web/shop.js",

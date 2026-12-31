@@ -396,18 +396,7 @@ impl Product {
         .into_iter()
         .flatten()
         {
-            text(url, 1024)?;
-            let parsed = reqwest::Url::parse(url).map_err(|_| Invalid("invalid resource URL"))?;
-            if parsed.scheme() != "https"
-                || !parsed.username().is_empty()
-                || parsed.password().is_some()
-                || parsed.query().is_some()
-                || parsed.fragment().is_some()
-            {
-                return Err(Invalid(
-                    "use public HTTPS resource links without credentials or query parameters",
-                ));
-            }
+            public_url(url)?;
         }
         for v in [
             g.diameter_mm,
@@ -448,6 +437,22 @@ impl Product {
         }
         Ok(())
     }
+}
+
+pub(crate) fn public_url(url: &str) -> Result<(), Error> {
+    text(url, 1024)?;
+    let parsed = reqwest::Url::parse(url).map_err(|_| Invalid("invalid resource URL"))?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(Invalid(
+            "use public HTTPS resource links without credentials or query parameters",
+        ));
+    }
+    Ok(())
 }
 
 impl Action {

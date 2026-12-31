@@ -1041,3 +1041,90 @@ async fn known_alias_cannot_hide_a_change_to_the_original() {
         server.close().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catalog_roundtrip_and_offline_inspection_never_overwrite_downloads() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::new(store(&dir).await)
+        .with_token(OP, Access::Operator)
+        .unwrap()
+        .with_token(READ, Access::Reader)
+        .unwrap();
+    let server = api::start("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let url = format!("http://{}", server.local_addr());
+    let model = dir.path().join("fixture.STP");
+    let bytes = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;";
+    std::fs::write(&model, bytes).unwrap();
+    let descriptor = parse(run(cli().args(["catalog", "inspect"]).arg(&model), b""));
+    assert_eq!(descriptor["sha256"], ha_shop::digest(bytes));
+    invoke(
+        &url,
+        &[
+            "add",
+            "--id",
+            "fixture",
+            "--kind",
+            "vise",
+            "--name",
+            "Vise",
+            "--part-number",
+            "V33",
+        ],
+        b"",
+    );
+    let mut sheet = invoke(&url, &["catalog", "init", "fixture"], b"");
+    sheet["sources"] = json!([{"title":"Sample vise","authority":"manufacturer","part_number":"V33","url":"https://example.com/vise","retrieved_at":"2026-01-10T11:20:00Z"}]);
+    sheet["profile"]["measurements"] = json!([{"dimension":"clamping_min_mm","value":0.0,"source":0},
+        {"dimension":"clamping_max_mm","value":35.5,"source":0}]);
+    sheet["files"] =
+        json!([{"name":"fixture.STP","label":"Model","scope":"part","file":descriptor,"source":0}]);
+    let data = serde_json::to_vec(&sheet).unwrap();
+    let args = [
+        "catalog",
+        "publish",
+        "--key",
+        "publish",
+        "--revision",
+        "0",
+        "--files",
+        dir.path().to_str().unwrap(),
+    ];
+    for _ in 0..2 {
+        assert_eq!(invoke(&url, &args, &data)["revision"], 1);
+    }
+    assert_eq!(
+        invoke(&url, &["catalog", "get", "fixture"], b"")["entry"]["sheet"]["files"],
+        sheet["files"]
+    );
+    assert_eq!(
+        invoke(&url, &["catalog", "fit", "--stock-mm", "35.5"], b"")["candidates"][0]["product"]["id"],
+        "fixture"
+    );
+    assert_eq!(invoke(&url, &["catalog", "changes"], b"")["next_cursor"], 1);
+    let out = dir.path().join("saved.step");
+    let download = || {
+        run(
+            cli()
+                .env("SHOP_URL", &url)
+                .env("SHOP_TOKEN", READ)
+                .args(["catalog", "download", &ha_shop::digest(bytes), "--output"])
+                .arg(&out),
+            b"",
+        )
+    };
+    assert_eq!(parse(download()), descriptor);
+    assert_eq!(std::fs::read(&out).unwrap(), bytes);
+    std::fs::write(&out, b"existing").unwrap();
+    assert!(!download().status.success());
+    assert_eq!(std::fs::read(&out).unwrap(), b"existing");
+    std::fs::write(&model, b"not the same file").unwrap();
+    assert!(
+        !run(
+            cli().env("SHOP_URL", &url).env("SHOP_TOKEN", OP).args(args),
+            &data
+        )
+        .status
+        .success()
+    );
+    server.close().await.unwrap();
+}

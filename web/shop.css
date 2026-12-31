@@ -90,6 +90,24 @@ span {
 #body .eyebrow {
   margin-top: var(--space-2);
 }
+.catalog dt {
+  overflow-wrap: anywhere;
+}
+.catalog .kit-detail-list {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+}
+.catalog .kit-row-status {
+  min-height: var(--control-size);
+}
+.catalog img {
+  display: block;
+  max-width: 100%;
+  max-height: 36dvh;
+  margin: var(--space-2) auto;
+  object-fit: contain;
+  border-radius: var(--control-radius);
+  background: white;
+}
 .placement,
 .external,
 .part {

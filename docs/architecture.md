@@ -21,6 +21,10 @@ Home Assistant panel / action -> HA companion         read-only consumers
   A cutter, its holder and a fixture are distinct roles. No duplicate occupier
   of the same role is allowed. Serialized units cannot be counted
   more than once in a record. Retiring hides a record, never erases history.
+- **[Catalog](catalog.md)** revisions cite product evidence, normalized
+  measurements, directional interfaces and immutable files by SHA-256. They
+  have their own sequence. Nothing in a sheet verifies the physical tool,
+  writes a machine or changes the inventory cursor.
 - **Event** is an append-only post-change snapshot with a global sequence, time,
   actor and optional note. Undo is another event and checks for slot conflicts.
   Receipts and product changes are not silently reversed by stock undo.
@@ -34,8 +38,10 @@ A single service owns a WAL database on local persistent storage. The writer
 takes a SQLite immediate transaction before checking keys, revisions and
 availability. The event, current view, import keys and replay response commit
 together. A retry uses the same actor and key. A different request under the
-same key yields 409. Keep one writer replica and use a consistent SQLite backup
-or stop it before copying the volume. Protect the database, WAL and backups.
+same key yields 409. Keep one writer replica. Stop it before copying the
+complete private data directory or take one consistent volume snapshot.
+The database, WAL and sibling `<database>.assets/` directory belong together.
+Protect backups and test restoring them together; SQLite alone omits the bytes.
 
 ## One machine registry
 

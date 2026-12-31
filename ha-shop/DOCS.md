@@ -62,6 +62,21 @@ existing entry. No pairing material is copied into the YAML or the entry.
 A fresh credential may be generated in memory for each pod. The database must
 be persistent; the bridge file should not be.
 
+## Specifications and backups
+
+Keep the service, CLI and companion on the same release. Before migrating,
+stop the writer and back up its entire private data directory. For example,
+`inventory.sqlite3` and `inventory.sqlite3.assets/` must travel together,
+including SQLite side files. To roll back, restore the matching data snapshot
+and release together. A SQLite-only copy loses manuals and models.
+
+The catalog shares this volume. The default file budget is 2 GiB, adjustable
+with `SHOP_ASSET_BUDGET` (bytes) on a standalone service. Leave room for
+SQLite, temporary writes, snapshots and any other apps. Keep the directory
+off web roots. No object store, bucket credentials or public file URL is used.
+See the [catalog guide](https://github.com/KittyCAD/ha-shop/blob/main/docs/catalog.md)
+for imports, transfers, retention and recovery.
+
 ## Haas Stats
 
 For a regular Home Assistant install, set up the [Haas Stats integration](https://github.com/KittyCAD/haas-stats).

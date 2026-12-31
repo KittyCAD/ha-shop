@@ -24,6 +24,7 @@ options.json
 /custom_components/ha_shop/_app_kit/
 /local/
 /data/
+*.assets/
 *.csv
 *.jsonl
 *receipts*.json

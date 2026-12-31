@@ -18,6 +18,9 @@ struct Options {
     bind: SocketAddr,
     #[arg(long, env = "SHOP_DATABASE", default_value = "shop.sqlite3")]
     database: PathBuf,
+    /// Maximum on-disk bytes for files beside the database; includes staged uploads.
+    #[arg(long,env="SHOP_ASSET_BUDGET",default_value_t=ha_shop::assets::DEFAULT_BUDGET)]
+    asset_budget: u64,
     /// Operator credential file. Do not put credentials on the command line.
     #[arg(long, env = "SHOP_TOKEN_FILE")]
     token_file: Option<PathBuf>,
@@ -75,7 +78,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     let supervisor = Supervisor::from_environment("ha_shop", ProxyPolicy::Direct)?;
-    let mut store = Store::open(&options.database)
+    let mut store = Store::open_with_budget(&options.database, options.asset_budget)
         .await
         .context("open shop database")?;
     let collector = if let Some(origin) = options.haas_url {

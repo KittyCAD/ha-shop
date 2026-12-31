@@ -881,16 +881,19 @@ source = "git+https://github.com/jessfraz/ha-app-kit?tag=v0.1.27#a1f68f3c1806705
 
 [[package]]
 name = "ha-shop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
  "dropshot",
+ "futures-util",
  "getrandom 0.4.4",
  "ha-app-kit-ha",
  "ha-app-kit-runtime",
  "ha-app-ui",
  "http",
+ "http-body",
+ "http-body-util",
  "reqwest",
  "schemars",
  "semver",
@@ -904,6 +907,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

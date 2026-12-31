@@ -1,5 +1,7 @@
 //! Local shop inventory. The server owns stock; clients submit explicit changes.
 pub mod api;
+pub mod assets;
+pub mod catalog;
 pub mod error;
 pub mod haas;
 pub mod model;
@@ -14,7 +16,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Stable identifiers for idempotency and for opaque source references.
 pub fn digest(bytes: impl AsRef<[u8]>) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(bytes)
+    hex_digest(&Sha256::digest(bytes))
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    bytes
         .iter()
         .fold(String::with_capacity(64), |mut out, byte| {
             use std::fmt::Write;
