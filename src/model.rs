@@ -263,6 +263,9 @@ pub struct Event {
     pub actor: String,
     pub action: String,
     pub note: Option<String>,
+    /// Specific piece acted on, even when the resulting mounts are unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<Location>,
     pub item: Item,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -425,6 +428,26 @@ impl Product {
             ));
         }
         Ok(())
+    }
+}
+
+impl Action {
+    pub(crate) fn target(&self) -> Result<Option<Location>, Error> {
+        let mount = match self {
+            Self::Break { mount: Some(mount) }
+            | Self::ReplaceBroken { mount }
+            | Self::Install { mount }
+            | Self::AlreadyInstalled { mount }
+            | Self::Remove { mount } => mount,
+            Self::AssignSlot { mount } | Self::ConfirmSlot { mount } => {
+                return Ok(Some(mount.normalized()?.into()));
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(match mount.numbered()? {
+            Some(pos) => pos.into(),
+            None => mount.clone(),
+        }))
     }
 }
 

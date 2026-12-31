@@ -1,5 +1,6 @@
 import { createStatusBadge, isPlainNavigationClick } from "./kit.js";
 import { assembly, slotsFor } from "./assembly.js";
+import { indexParts, searchSlots } from "./search.js";
 
 function element(tag, cls, text) {
   const e = document.createElement(tag);
@@ -67,9 +68,7 @@ function toolTable(machine, slots, nav, illustrate, previous) {
   search.id = "slot-search";
   search.autocomplete = "off";
   search.placeholder =
-    machine.table_kind === "lathe"
-      ? "T#, station, or part"
-      : "T#, pocket, or part";
+    machine.table_kind === "lathe" ? "T#, station" : "T#, P#, part";
   const status = element("select");
   status.id = "pair-state";
   const fields = element("div", "kit-filter-search");
@@ -116,7 +115,11 @@ function toolTable(machine, slots, nav, illustrate, previous) {
         element(
           "span",
           "equipment-card-meta",
-          slot.cutter ? "No holder" : "No cutter",
+          slot.cutter
+            ? "Holder unpaired"
+            : [slot.report?.tool_type, "Cutter unpaired"]
+                .filter(Boolean)
+                .join(" · "),
         ),
       );
     else if (state === "empty" && slot.report?.tool_type)
@@ -124,32 +127,11 @@ function toolTable(machine, slots, nav, illustrate, previous) {
     if (labels.childElementCount) row.append(labels);
     list.append(row);
     illustrate(row, () => preview.append(assembly(slot, true)));
-    const terms = [
+    const entry = indexParts(parts, [
       slot.report?.tool_type,
       locationText(machine, slot.report),
-      ...parts.flatMap(({ product: p, stock: s }) => [
-        p.name,
-        p.part_number,
-        p.manufacturer,
-        s.details.serial,
-      ]),
-    ]
-      .join(" ")
-      .toLowerCase();
-    rows.push({ row, slot, state, terms });
-  }
-  // A T number names a tool, not the pocket where Haas stores it.
-  function matches({ slot, terms }, word) {
-    const number = word.match(/^(t|p|pocket|station)?(\d+)$/);
-    if (number) {
-      const [, prefix, value] = number;
-      if (!prefix || prefix === "t") return slot.slot === "T" + Number(value);
-      return !slot.report?.active && slot.report?.pocket === Number(value);
-    }
-    return (
-      terms.includes(word) ||
-      terms.replaceAll("-", "").includes(word.replaceAll("-", ""))
-    );
+    ]);
+    rows.push({ row, slot, state, entry });
   }
   const states = [
     ["all", "All"],
@@ -161,12 +143,7 @@ function toolTable(machine, slots, nav, illustrate, previous) {
   const same = previous?.dataset.machine === machine.id;
   if (same) search.value = previous.querySelector("input").value;
   const update = (selected = status.value || "all") => {
-    const words = search.value
-      .trim()
-      .toLowerCase()
-      .replace(/\b(pocket|station|[pt])\s+(?=\d+\b)/g, "$1")
-      .split(/\s+/);
-    const match = rows.filter((r) => words.every((word) => matches(r, word)));
+    const match = searchSlots(rows, search.value);
     const subset = (value) =>
       match.filter(
         (r) =>
@@ -190,10 +167,10 @@ function toolTable(machine, slots, nav, illustrate, previous) {
     if (!count) {
       const clear = element("button", "quiet", "Show all");
       clear.type = "button";
-      clear.onclick = () => {
+      clear.onclick = (event) => {
         search.value = "";
         update("all");
-        search.focus();
+        if (!event.detail) search.focus();
       };
       result.append(" ", clear);
     }
@@ -262,8 +239,8 @@ export function renderMachines(
       );
       const copy = element("span", "kit-row-copy");
       const { slots, fixture, pending } = slotsFor(machine, items);
-      const paired =
-        slots.filter((s) => s.holder || s.cutter).length + fixture.length;
+      const paired = slots.filter((s) => s.holder && s.cutter).length;
+      const partial = slots.filter((s) => !!s.holder !== !!s.cutter).length;
       const reported = machine.tools
         ? machine.tools.length + " reported"
         : "Tool table unavailable";
@@ -276,6 +253,8 @@ export function renderMachines(
             machine.model,
             reported,
             paired ? paired + " paired" : "",
+            partial ? partial + " partial" : "",
+            fixture.length ? fixture.length + " workholding" : "",
             pending.length ? pending.length + " awaiting position" : "",
             slots.some((s) => s.review) ? "Check pairings" : "",
           ]

@@ -540,6 +540,15 @@
           "sequence": {
             "format": "int64",
             "type": "integer"
+          },
+          "target": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Location"
+              }
+            ],
+            "description": "Specific piece acted on, even when the resulting mounts are unchanged.",
+            "nullable": true
           }
         },
         "required": [

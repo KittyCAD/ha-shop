@@ -526,7 +526,9 @@ async def test_item_first_record_machine_then_resolve_position(
     await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
     path = folder / f"390-{theme}"
     row = page.get_by_role("link", name="Spot drill")
-    await row.scroll_into_view_if_needed()
+    await embedded_panel(page)
+    await page.get_by_role("searchbox", name="Search inventory").fill("3mm")
+    await expect(page.locator("[data-item]")).to_have_count(1)
     await page.screenshot(path=f"{path}-a-start.png", animations="disabled")
     await row.click()
     dialog = page.get_by_role("dialog")
@@ -1135,15 +1137,20 @@ async def test_filters_on_the_floor(
     filter_panel = page.locator("#equipment-filters")
     if not await filter_panel.evaluate("el=>el.open"):
         await filter_panel.locator("summary").click()
-    await filter_panel.get_by_label("Machine", exact=True).select_option("mill")
+    await filter_panel.get_by_role(
+        "combobox", name="Machine", exact=True
+    ).select_option("mill")
     await expect(page.locator("#result-count")).to_have_text("2 of 5 items")
-    await filter_panel.get_by_label("Status").select_option("broken")
+    await filter_panel.get_by_role("combobox", name="Status", exact=True).select_option(
+        "broken"
+    )
     await expect(page.locator("[data-item]")).to_have_count(1)
     await expect(page.locator("[data-item]")).to_contain_text("Square end mill")
     await page.screenshot(path=f"{path}-open.png", animations="disabled")
     await filter_panel.locator("summary").click()
     await page.screenshot(path=f"{path}-active.png", animations="disabled")
-    await page.get_by_role("button", name="Remove Broken").click()
+    await page.get_by_role("button", name="Remove Broken").press("Enter")
+    await expect(page.get_by_role("button", name="Remove Mill 01")).to_be_focused()
     await expect(page.locator("[data-item]")).to_have_count(2)
     await page.get_by_role("link", name="Machines", exact=True).click()
     await page.get_by_role("link", name="Mill 01").click()
@@ -1180,6 +1187,7 @@ async def test_filters_on_the_floor(
     await page.get_by_role("link", name="Inventory", exact=True).click()
     await expect(page.locator("#result-count")).to_have_text("2 of 5 items")
     await page.get_by_role("button", name="Clear filters").click()
+    await expect(filter_panel.locator("summary")).to_be_focused()
     await expect(page.locator("#result-count")).to_have_text("5 items")
     await expect(page.get_by_role("group", name="Active filters")).to_have_count(0)
     assert await page.locator("ha-shop-panel").evaluate(
@@ -1209,13 +1217,14 @@ async def test_replace_break_correct_and_flag(
     await expect(swap).not_to_be_checked()
     await swap.check()
     await expect(dialog).to_contain_text("1 → 0 available")
-    mark = dialog.get_by_role("button", name="Mark broken and replace")
+    mark = dialog.get_by_role("button", name="Log swap")
     await expect_touch_target(mark)
     await page.screenshot(path=f"{path}-replace.png", animations="disabled")
     await mark.click()
     await expect(dialog).to_be_hidden()
     await expect(slot).to_contain_text("Square end mill")
     await expect(page.get_by_role("button", name="Undo break")).to_be_visible()
+    await expect(page.locator("#notice")).to_contain_text("Mill 01 · T5 · EM-16")
     await page.screenshot(path=f"{path}-saved.png", animations="disabled")
     await page.get_by_role("button", name="Undo break").click()
     await dialog.get_by_role("button", name="Undo", exact=True).click()
@@ -1282,3 +1291,99 @@ async def test_return_cutter_is_not_a_broken_or_removed_holder(page: Page) -> No
     await page.get_by_role("link", name="Inventory", exact=True).click()
     await expect(page.locator("#item-bit")).to_contain_text("4 available")
     await expect(page.locator("#item-bit")).not_to_contain_text("broken")
+
+
+async def test_two_machines_one_bin_never_guesses_the_piece(
+    page: Page,
+    service: str,
+) -> None:
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as session:
+        for mount in [{"machine_id": "mill", "slot": "T4"}, {"machine_id": "lathe"}]:
+            async with session.get("/v1/inventory/bit") as current:
+                etag = current.headers["ETag"]
+            async with session.post(
+                "/v1/inventory/bit/events",
+                headers={
+                    "Idempotency-Key": "pair-" + mount["machine_id"],
+                    "If-Match": etag,
+                },
+                json={"change": {"action": "install", "mount": mount}},
+            ) as response:
+                assert response.status == 200, await response.text()
+    await page.get_by_role("button", name="Refresh inventory").click()
+    row = page.locator('[data-item="bit"]')
+    await expect(row).to_contain_text("2 available")
+    machine = page.get_by_role("combobox", name="Machine", exact=True)
+    await machine.select_option("lathe")
+    await expect(row).to_contain_text("Lathe 02 · Position pending")
+    await expect(row).not_to_contain_text("T4")
+    search = page.get_by_role("searchbox", name="Search inventory")
+    await search.fill("T4")
+    await expect(row).to_have_count(0)
+    await search.clear()
+    await machine.select_option("mill")
+    await expect(row).to_contain_text("Mill 01 · T4")
+    await expect(row).not_to_contain_text("Lathe")
+    await page.get_by_role("combobox", name="Status").select_option("unslotted")
+    await expect(row).to_have_count(0)
+    await page.locator("#clear").click()
+    await row.click()
+    dialog = page.get_by_role("dialog")
+    writes = []
+    page.on("request", lambda r: writes.append(r.url) if r.method == "POST" else None)
+    for label, pieces in [("Report broken", 3), ("Return to stock", 2)]:
+        if label == "Return to stock":
+            await dialog.get_by_text("More actions").click()
+        await dialog.get_by_role("button", name=label).click()
+        choice = dialog.get_by_role("combobox", name="Which piece?")
+        save = dialog.locator('button[type="submit"]')
+        await expect(choice).to_have_value("")
+        await expect(choice.locator("option").first).to_have_text("Select a piece")
+        await expect(choice.locator("option")).to_have_count(pieces + 1)
+        await expect(save).to_be_disabled()
+        await choice.select_option("0")
+        await expect(save).to_be_enabled()
+        await choice.select_option("")
+        await expect(save).to_be_disabled()
+        await dialog.locator("#edit").evaluate("f => f.requestSubmit()")
+        await expect(choice).to_be_visible()
+        await dialog.get_by_role("button", name="Cancel").click()
+    assert not writes
+    await dialog.get_by_role("button", name="Report broken").click()
+    await dialog.get_by_role("combobox", name="Which piece?").select_option(
+        label="Mill 01 · T4"
+    )
+    await dialog.get_by_role(
+        "checkbox", name="Replaced with an identical spare"
+    ).check()
+    await dialog.get_by_role("button", name="Log swap").click()
+    await expect(row).to_contain_text("1 available")
+    await expect(row).to_contain_text("1 broken")
+    await expect(row).to_contain_text("Mill 01 · T4")
+    assert len(writes) == 1
+    await row.click()
+    entry = dialog.locator(".kit-activity-feed li").first
+    await expect(entry).to_contain_text("Replaced broken piece")
+    await expect(entry.locator("p").first).to_have_text("Mill 01 · T4")
+
+
+async def test_swap_cannot_outlive_the_report_that_allowed_it(page: Page) -> None:
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    dialog = page.get_by_role("dialog")
+    refresh = page.get_by_role("button", name="Refresh inventory")
+    async with pending_response(page, "**/v1/machines", refresh, "offline"):
+        await page.locator("#slot-T5").click()
+        await dialog.get_by_role("button", name="Report broken").click()
+        await dialog.get_by_role(
+            "checkbox", name="Replaced with an identical spare"
+        ).check()
+        await expect(dialog.get_by_role("button", name="Log swap")).to_be_enabled()
+    await expect(refresh).to_be_enabled()
+    await expect(dialog.get_by_role("button", name="Log swap")).to_have_count(0)
+    await expect(dialog.get_by_role("button", name="Report broken")).to_be_visible()
+    await dialog.get_by_role("button", name="Report broken").click()
+    await expect(dialog.get_by_role("checkbox")).to_have_count(0)
+    await expect(dialog.get_by_role("button", name="Mark broken")).to_be_enabled()

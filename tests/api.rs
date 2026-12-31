@@ -43,6 +43,7 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
         "/assets/shop.js",
         "/assets/assembly.js",
         "/assets/machines.js",
+        "/assets/search.js",
         "/assets/kit.js",
         "/assets/shop.css",
         "/assets/kit.css",

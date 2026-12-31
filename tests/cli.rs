@@ -467,9 +467,15 @@ async fn install_and_replace_a_spare_with_no_slot_then_assign_it_once() {
     assert_eq!(spare["stock"]["available"], 0);
     assert_eq!(spare["stock"]["broken"], 2);
     assert_eq!(spare["mounts"], located["mounts"]);
+    let events = invoke(&url, &["history", "bit"], b"");
+    assert_eq!(events["events"][4]["action"], "replaced_broken");
     assert_eq!(
-        invoke(&url, &["history", "bit"], b"")["events"][4]["action"],
-        "replaced_broken"
+        events["events"][4]["target"],
+        json!({"machine_id":"mill","slot":"T4"})
+    );
+    assert_eq!(
+        events["events"][2]["target"],
+        json!({"machine_id":"mill","slot":null})
     );
     server.close().await.unwrap();
 }

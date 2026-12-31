@@ -383,6 +383,7 @@ async fn static_asset(_req: Request, path: Path<Id>) -> Result<Response<Body>, H
         "kit.css" => asset("text/css", ha_app_ui::STYLESHEET),
         "assembly.js" => asset("text/javascript", ha_app_ui::web_asset!("assembly.js")),
         "machines.js" => asset("text/javascript", ha_app_ui::web_asset!("machines.js")),
+        "search.js" => asset("text/javascript", ha_app_ui::web_asset!("search.js")),
         "shop.js" => asset("text/javascript", ha_app_ui::web_asset!("shop.js")),
         "shop.css" => asset("text/css", ha_app_ui::web_asset!("shop.css")),
         _ => Err(Error::NotFound.into()),

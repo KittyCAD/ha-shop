@@ -556,6 +556,52 @@ async fn reviewed_invoices_add_once_even_after_a_correction_and_missing_quantity
 }
 
 #[tokio::test]
+async fn explicit_bin_can_resolve_ambiguity_but_cannot_change_the_purchased_product() {
+    let (_dir, store) = setup().await;
+    let wrong = create(&store, "vise", Kind::Vise, 1).await;
+    let drill = create(&store, "drill", Kind::SpotDrill, 2).await;
+    let mut line = line(7);
+    for (key, part, dest) in [
+        ("wrong-kind", None, "vise"),
+        ("wrong-sku", Some("new"), "drill"),
+        ("other-product", Some("vise"), "drill"),
+    ] {
+        line.item_id = Some(dest.into());
+        line.part_number = part.map(str::to_owned);
+        let batch = RampBatch {
+            lines: vec![line.clone()],
+        };
+        let preview = store.preview(&batch).await.unwrap();
+        assert_eq!(preview.lines[0].decision, Decision::Conflict);
+        let apply = Apply {
+            batch,
+            review: preview.review,
+        };
+        assert!(matches!(
+            store.import(write(key), &apply).await,
+            Err(Conflict(_))
+        ));
+    }
+    assert_eq!(store.get("vise").await.unwrap(), wrong);
+    assert_eq!(store.get("drill").await.unwrap(), drill);
+    line.part_number = Some("Drill".into());
+    let batch = RampBatch { lines: vec![line] };
+    let preview = store.preview(&batch).await.unwrap();
+    assert_eq!(preview.lines[0].decision, Decision::Match);
+    store
+        .import(
+            write("correct"),
+            &Apply {
+                batch,
+                review: preview.review,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.get("drill").await.unwrap().stock.available, 7);
+}
+
+#[tokio::test]
 async fn do_not_guess_which_bin_matches_a_receipt() {
     let (_dir, store) = setup().await;
     let mut bin = stock("A", Kind::SpotDrill, 1);
