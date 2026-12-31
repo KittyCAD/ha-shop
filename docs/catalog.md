@@ -1,7 +1,9 @@
 # Product catalog
 
 **Inventory → Filters → Find a fit** takes a stock width or drill diameter in
-millimeters. Open an item and expand **Specifications & files**. **Matching
+millimeters. Choose **Results** or press Enter to put away the keyboard
+and keep the active filter. Open an item and expand **Specifications & files**.
+Look under **More files** for additional models and manuals. **Matching
 equipment** follows a mating interface or a manufacturer-supported machine
 model. **Installed on** instead shows real placements. **Save** verifies the
 local file before downloading it. Use HTTPS or localhost for browser downloads.

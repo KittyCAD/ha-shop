@@ -1535,20 +1535,34 @@ async def test_table_finds_serial_sku_and_size_without_confusing_pockets(
 
 async def publish_catalog(service: str, revision: int = 0) -> bytes:
     payload = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;"
-    digest = hashlib.sha256(payload).hexdigest()
     async with aiohttp.ClientSession(
         base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
     ) as session:
-        async with session.put(
-            f"/v1/assets/{digest}",
-            data=payload,
-            headers={
-                "Idempotency-Key": digest,
-                "Content-Type": "application/octet-stream",
-            },
-        ) as response:
-            assert response.status == 200, await response.text()
-            file = await response.json()
+        files = []
+        for label, name, body in (
+            ("Manual", "care.pdf", b"%PDF-1.7\ncare\n%%EOF"),
+            ("Manual", "setup.pdf", b"%PDF-1.7\nsetup\n%%EOF"),
+            ("3D model", "example.step", payload),
+        ):
+            digest = hashlib.sha256(body).hexdigest()
+            async with session.put(
+                f"/v1/assets/{digest}",
+                data=body,
+                headers={
+                    "Idempotency-Key": digest,
+                    "Content-Type": "application/octet-stream",
+                },
+            ) as response:
+                assert response.status == 200, await response.text()
+                files.append(
+                    {
+                        "label": label,
+                        "source": 0,
+                        "name": name,
+                        "file": await response.json(),
+                        "scope": "part",
+                    }
+                )
         for item in ("bit", "taper", "vise"):
             product = await (await session.get(f"/v1/products/{item}")).json()
             measurements = []
@@ -1593,15 +1607,7 @@ async def publish_catalog(service: str, revision: int = 0) -> bytes:
                         }
                     ],
                 },
-                "files": [
-                    {
-                        "label": "3D model",
-                        "source": 0,
-                        "name": "example.step",
-                        "file": file,
-                        "scope": "part",
-                    }
-                ],
+                "files": files if item == "bit" else files[-1:],
             }
             async with session.put(
                 f"/v1/products/{item}/catalog",
@@ -1644,6 +1650,16 @@ async def test_fit_specs_related_tools_and_verified_file(
     await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
     path = folder / f"{width}-{theme}-catalog"
     await page.screenshot(path=f"{path}-fit.png", animations="disabled", full_page=True)
+    finish = panel.get_by_role("button", name="Results (1)")
+    await expect_touch_target(finish)
+    if width == 390:
+        await size.press("Enter")
+    else:
+        await finish.click()
+    await expect(panel.locator("summary")).to_be_focused()
+    await expect(size).to_be_hidden()
+    await expect(row).to_be_in_viewport(ratio=1)
+    await page.screenshot(path=f"{path}-results.png", animations="disabled")
     await row.click()
     dialog = page.get_by_role("dialog")
     await expect(dialog.get_by_role("heading", name="History")).to_be_visible()
@@ -1667,6 +1683,16 @@ async def test_fit_specs_related_tools_and_verified_file(
     assert saved.suggested_filename == "example.step"
     file = await saved.path()
     assert await asyncio.to_thread(file.read_bytes) == payload
+    extra = dialog.get_by_text("More files (2)", exact=True)
+    await expect(dialog.get_by_role("button", name="Save Manual")).to_have_count(0)
+    await extra.click()
+    await expect(
+        dialog.get_by_role("button", name="Save Manual · PDF · care.pdf")
+    ).to_be_visible()
+    await expect(
+        dialog.get_by_role("button", name="Save Manual · PDF · setup.pdf")
+    ).to_be_visible()
+    await extra.click()
     await dialog.get_by_text("All specifications & sources").click()
     await expect(dialog.get_by_text("24000 rpm", exact=True)).to_be_visible()
     await mate.click()

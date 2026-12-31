@@ -142,6 +142,10 @@ function downloads(parent, files, ui) {
     const copy = el("span");
     const details = [formats[a.file.format], size(a.file.bytes)];
     if (a.scope === "family") details.push("Product family");
+    const duplicate = ui.files.some(
+      (b) => b !== a && b.label === a.label && b.file.format === a.file.format,
+    );
+    if (duplicate) details.push(a.name);
     const meta = el("span", "equipment-card-meta", details.join(" · "));
     copy.append(el("span", "equipment-card-name", a.label), meta);
     const save = button(
@@ -174,7 +178,14 @@ function downloads(parent, files, ui) {
       },
       "quiet kit-ledger-value",
     );
-    save.setAttribute("aria-label", "Save " + a.label + " · " + details[0]);
+    save.setAttribute(
+      "aria-label",
+      "Save " +
+        a.label +
+        " · " +
+        details[0] +
+        (duplicate ? " · " + a.name : ""),
+    );
     row.append(copy, save);
     ledger.append(row);
   }
@@ -364,8 +375,25 @@ export function mountCatalog(spec, product, context) {
         sheet.profile.supported_models.length
       )
         matches(target, sheet, revision, ui);
+      const fileUI = { ...ui, files: sheet.files };
       const docs = sheet.files.filter((a) => !pictures[a.file.format]);
-      if (docs.length) downloads(target, docs, ui);
+      if (docs.length > 2) {
+        const first =
+          docs.find((a) => a.scope === "part" && a.file.format === "step") ??
+          docs.find((a) => a.scope === "part") ??
+          docs[0];
+        downloads(target, [first], fileUI);
+        const more = el("details", "kit-disclosure");
+        more.append(
+          el("summary", null, "More files (" + (docs.length - 1) + ")"),
+        );
+        downloads(
+          more,
+          docs.filter((a) => a !== first),
+          fileUI,
+        );
+        target.append(more);
+      } else if (docs.length) downloads(target, docs, fileUI);
       const images = sheet.files.filter((a) => pictures[a.file.format]);
       if (images.length) {
         const section = el("details", "kit-disclosure");
@@ -397,7 +425,7 @@ export function mountCatalog(spec, product, context) {
             image.remove();
           }
         };
-        downloads(section, images, ui);
+        downloads(section, images, fileUI);
         target.append(section);
       }
       references(target, sheet, ui);

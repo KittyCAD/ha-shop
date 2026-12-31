@@ -374,7 +374,8 @@ class ShopPanel extends HTMLElement {
                 <label>Manufacturer<select id="maker"><option value="">All</option></select></label>
                 <label>Location<select id="location"><option value="">All</option></select></label>
                 <label>Find a fit<select id="fit"><option value="">All</option><option value="stock_mm">Vise</option><option value="drill_mm">Drill</option></select></label>
-                <label hidden><span id="fit-label"></span><input id="fit-size" type="number" min="0" max="1000000" step="any" inputmode="decimal" placeholder="mm"></label>
+                <label hidden><span id="fit-label"></span><input id="fit-size" type="number" min="0" max="1000000" step="any" inputmode="decimal" enterkeyhint="done" placeholder="mm"></label>
+                <button id="fit-results" type="button" hidden>Results</button>
               </div>
             </details>
             <button id="clear" class="quiet" type="button" hidden>Clear filters</button>
@@ -462,6 +463,20 @@ class ShopPanel extends HTMLElement {
       if (this.#fit) this.#get("fit-size").focus();
     };
     this.#get("fit-size").oninput = () => this.#runFit();
+    const done = this.#get("fit-results");
+    done.onclick = () => {
+      const filters = this.#get("equipment-filters");
+      filters.open = false;
+      const summary = filters.querySelector("summary");
+      summary.focus({ preventScroll: true });
+      summary.scrollIntoView({ block: "nearest" });
+    };
+    this.#get("fit-size").onkeydown = (event) => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        done.click();
+      }
+    };
     this.#toolbar = createFilterToolbar(this.#get("equipment-filters"), {
       clear: this.#get("clear"),
       onClear: () => {
@@ -802,7 +817,8 @@ class ShopPanel extends HTMLElement {
     const field = this.#get("fit").value;
     const input = this.#get("fit-size");
     const status = this.#get("fit-status");
-    input.parentElement.hidden = status.hidden = !field;
+    const done = this.#get("fit-results");
+    done.hidden = input.parentElement.hidden = status.hidden = !field;
     status.textContent = "";
     if (!field) {
       input.value = "";
@@ -814,6 +830,7 @@ class ShopPanel extends HTMLElement {
       : "Diameter (mm)";
     const size = input.valueAsNumber;
     const valid = size > 0 && input.validity.valid;
+    done.disabled = !valid;
     const fit = {
       controller: new AbortController(),
       label: valid
@@ -997,6 +1014,10 @@ class ShopPanel extends HTMLElement {
       ].filter((f) => f.label),
     );
     const items = subset(status).filter(selected[3]);
+    if (this.#fit)
+      this.#get("fit-results").textContent = this.#fit.pending
+        ? "Results"
+        : "Results (" + items.length + ")";
     const total = this.#items.filter((i) =>
       status === "retired" ? i.stock.retired : !i.stock.retired,
     ).length;
