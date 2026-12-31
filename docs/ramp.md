@@ -92,8 +92,9 @@ for comparison across attachments. Legacy receipt keys continue to work.
    original line position, not the description. Reordered OCR content needs human
    review. The exact normalized manufacturer + part number can match one bin;
    never infer placement, serial number, geometry or a machine slot from a SKU.
-   Specify an existing `item_id` to resolve an ambiguous bin by hand. Limit
-   each reviewed file to 500 lines and 1 MiB. Keep batches private.
+   Specify an existing `item_id` to resolve an ambiguous bin by hand. A
+   conflicting kind, manufacturer or part number still blocks the import.
+   Limit each reviewed file to 500 lines and 1 MiB. Keep batches private.
 3. Preview the reviewed JSON. This transaction is rolled back. The result for
    each zero-based line is `new`, `match`, `duplicate` or `conflict`.
 
@@ -108,10 +109,17 @@ and matched revisions. Conflicts reject the entire batch. Retry a lost response
 with the same key and body. A new preview skips unchanged lines, even after a
 physical count. Changed data under an imported key is a conflict, not an update.
 
-4. At the bin, confirm the usable, unmounted quantity with
-   `ha-shop count ITEM_ID NUMBER` or **Confirm count**. The count replaces the
-   available value and clears that bin's pending purchases. **Receive** instead
-   increments stock and is intended for another, physically verified delivery.
+4. Applying a known quantity adds that many available units **once**. Do not
+   also receive the same delivery. A missing quantity leaves availability alone
+   and sets **Needs count**. A later delivery doesn't clear that missing count.
+   For a correction, choose **Adjust count** (or **Confirm count**) or run
+   `ha-shop count ITEM_ID NUMBER`. Enter the total usable spares, excluding
+   installed and broken pieces. Zero is valid.
+
+Since 0.4.0, a new preview is required for a batch previewed on an older
+server. Retrying a committed batch with its original key and body is safe.
+Upgrading never credits old pending purchases on top of later counts or
+placements. Reconcile those older bins with **Confirm count**.
 
 Shop receives only the opaque line key and reviewed item fields. Raw receipts,
 provider IDs, files, prices, personal data and signed links do not belong in

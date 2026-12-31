@@ -339,7 +339,7 @@ async fn preview(req: Request, body: TypedBody<RampBatch>) -> Result<Reply<Previ
         req.context().store.preview(&body.into_inner()).await?,
     ))
 }
-/// Apply a reviewed batch atomically. Receipt lines never increase usable stock.
+/// Apply a reviewed batch atomically. New known quantities increase available stock once.
 #[endpoint {method=POST,path="/v1/imports",tags=["imports"]}]
 async fn apply_import(req: Request, body: TypedBody<Apply>) -> Result<Reply<Preview>, HttpError> {
     Ok(reply(
@@ -383,6 +383,7 @@ async fn static_asset(_req: Request, path: Path<Id>) -> Result<Response<Body>, H
         "kit.css" => asset("text/css", ha_app_ui::STYLESHEET),
         "assembly.js" => asset("text/javascript", ha_app_ui::web_asset!("assembly.js")),
         "machines.js" => asset("text/javascript", ha_app_ui::web_asset!("machines.js")),
+        "search.js" => asset("text/javascript", ha_app_ui::web_asset!("search.js")),
         "shop.js" => asset("text/javascript", ha_app_ui::web_asset!("shop.js")),
         "shop.css" => asset("text/css", ha_app_ui::web_asset!("shop.css")),
         _ => Err(Error::NotFound.into()),

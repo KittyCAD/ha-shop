@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0
+
+- Apply reviewed Ramp quantities directly to stock. Correct counts on the
+  item without changing installed or broken pieces.
+- Filter inventory by machine and availability, find a tool number or pocket,
+  and see partial assemblies in compact App Kit rows.
+- Install a spare without a tool number. Assign the number later without
+  deducting a second piece.
+- Report a break from the slot, optionally replace a tool with an identical
+  spare, undo a mistake or request a reorder.
+
 ## 0.3.1
 
 - Draw tool previews as you scroll. Search by part number with or without

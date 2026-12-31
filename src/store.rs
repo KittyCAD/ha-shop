@@ -1,6 +1,6 @@
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::{
     FromRow, SqliteConnection, SqlitePool,
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
@@ -44,6 +44,16 @@ impl ItemRow {
     }
 }
 
+// Keep the item at the root: pre-0.4 snapshots, undo and older readers can
+// all read the same record. A swap alone cannot be inferred from a snapshot.
+#[derive(Serialize, Deserialize)]
+struct EventSnapshot<T> {
+    #[serde(flatten)]
+    item: T,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<model::Location>,
+}
+
 #[derive(FromRow)]
 struct EventRow {
     sequence: i64,
@@ -55,13 +65,15 @@ struct EventRow {
 }
 impl EventRow {
     fn decode(self) -> Result<Event, Error> {
+        let snapshot: EventSnapshot<Item> = serde_json::from_str(&self.snapshot)?;
         Ok(Event {
             sequence: self.sequence,
             occurred_at: self.occurred_at,
             actor: self.actor,
             action: self.action,
             note: self.note,
-            item: serde_json::from_str(&self.snapshot)?,
+            item: snapshot.item,
+            target: snapshot.target,
         })
     }
 }
@@ -333,15 +345,41 @@ impl Store {
             if body.expected_tool.is_some()
                 && !matches!(
                     &body.change,
-                    Action::Install { .. }
-                        | Action::AssignSlot { .. }
+                    Action::AssignSlot { .. }
                         | Action::ConfirmSlot { .. }
+                        | Action::Install {
+                            mount: model::Location { slot: Some(_), .. }
+                        }
+                        | Action::ReplaceBroken {
+                            mount: model::Location { slot: Some(_), .. }
+                        }
                         | Action::AlreadyInstalled {
                             mount: model::Location { slot: Some(_), .. }
                         }
                 )
             {
                 return Err(Invalid("a reported tool requires a numbered placement"));
+            }
+            if let Action::ReplaceBroken { mount } = &body.change {
+                // A swap keeps the same mount row, so set_mounts won't run.
+                let fleet = self.directory().snapshot().await;
+                if let Some(position) = mount.numbered()? {
+                    let current = fleet.placement_type(
+                        &position,
+                        item.product.kind.role()?,
+                        body.expected_tool.as_ref(),
+                    )?;
+                    if current.is_some()
+                        && item
+                            .mounts
+                            .iter()
+                            .any(|m| m.position == position && m.paired_type != current)
+                    {
+                        return Err(Conflict("check the reported cutter before replacing it"));
+                    }
+                } else {
+                    fleet.enrolled(&mount.machine_id)?;
+                }
             }
             let action = if let Action::Undo { sequence } = &body.change {
                 let rows = sqlx::query_as::<_, EventRow>(LAST_TWO)
@@ -382,7 +420,7 @@ impl Store {
                 set_mounts(db, &mut item, &mounts, &fleet, body).await?;
             }
             update(db, &mut item).await?;
-            log(db, &item, actor, action, body.note.as_deref()).await?;
+            log(db, &item, actor, action, Some(body)).await?;
             Ok(item)
         })
         .await
@@ -612,14 +650,18 @@ async fn log(
     item: &Item,
     actor: &str,
     action: &str,
-    note: Option<&str>,
+    event: Option<&RecordEvent>,
 ) -> Result<(), Error> {
+    let target = match event {
+        Some(body) => body.change.target()?,
+        None => None,
+    };
     sqlx::query(APPEND)
         .bind(&item.id)
         .bind(actor)
         .bind(action)
-        .bind(note)
-        .bind(serde_json::to_string(item)?)
+        .bind(event.and_then(|body| body.note.as_deref()))
+        .bind(serde_json::to_string(&EventSnapshot { item, target })?)
         .execute(db)
         .await?;
     Ok(())
@@ -691,8 +733,9 @@ async fn intake(
             }
         };
         if item.stock.retired
-            || (line.item_id.is_none()
-                && (item.stock.details.serial.is_some() || item.product.kind != spec.kind))
+            || spec.conflicts_with(&item.product)
+            || found.as_ref().is_some_and(|id| id != &item.product.id)
+            || (line.item_id.is_none() && item.stock.details.serial.is_some())
         {
             lines.push(Proposed {
                 index,
@@ -703,10 +746,13 @@ async fn intake(
             continue;
         }
         versions.push(item.revision);
+        // Only newly accepted purchases reach this point. Leave legacy pending
+        // balances and any earlier line with a missing quantity unresolved.
         if let Some(n) = line.quantity {
-            model::add(&mut item.stock.pending, n)?;
+            model::add(&mut item.stock.available, n)?;
+        } else {
+            item.stock.needs_count = true;
         }
-        item.stock.needs_count = true;
         let decision = if target.is_some() {
             update(db, &mut item).await?;
             Decision::Match
@@ -724,7 +770,14 @@ async fn intake(
         });
     }
     lines.sort_unstable_by_key(|proposal| proposal.index);
-    let review = crate::digest(serde_json::to_vec(&(batch, &lines, versions))?);
+    // A pre-upgrade preview authorized pending stock, not usable stock. Bind
+    // the new effect to the preview, not the source or retry fingerprints.
+    let review = crate::digest(serde_json::to_vec(&(
+        "available-v1",
+        batch,
+        &lines,
+        versions,
+    ))?);
     Ok(Preview { lines, review })
 }
 

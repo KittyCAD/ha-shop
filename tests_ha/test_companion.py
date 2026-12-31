@@ -432,15 +432,15 @@ async def test_read_only_haas_feed_and_broken_slot(
     paired = await client.post(
         f"{PREFIX}/inventory/{holder}/events",
         json={
-            "change": {"action": "already_installed", "mount": position},
+            "change": {"action": "install", "mount": position},
             "expected_tool": {"tool_type": "drill"},
         },
         headers={"Idempotency-Key": "holder-on-mill", "If-Match": '"1"'},
     )
     assert paired.status == 200
     confirmed = await paired.json()
-    assert confirmed["stock"]["available"] == 0 and confirmed["stock"]["needs_count"]
-    assert confirmed["stock"]["pending"] == 4
+    assert confirmed["stock"]["available"] == 3
+    assert not confirmed["stock"]["needs_count"] and confirmed["stock"]["pending"] == 0
     extra = await client.post(
         f"{PREFIX}/inventory/bit/events",
         json={

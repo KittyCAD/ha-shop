@@ -214,7 +214,7 @@ async fn table_fixture_is_not_a_paired_tool_number() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn imports_are_reviewed_and_not_usable_until_counted() {
+async fn reviewed_quantities_are_usable_and_only_unknown_units_need_counting() {
     let dir = tempfile::tempdir().unwrap();
     let ctx = Context::new(store(&dir).await)
         .with_token(OP, Access::Operator)
@@ -263,10 +263,14 @@ async fn imports_are_reviewed_and_not_usable_until_counted() {
     assert_eq!(applied, preview);
     let repeated = invoke(&url, &["ramp", "preview"], safe.as_bytes());
     assert_eq!(repeated["lines"][0]["decision"], "duplicate");
-    let snapshot = invoke(&url, &["list", "--needs-count", "--kind", "drill"], b"");
+    let uncounted = invoke(&url, &["list", "--needs-count"], b"");
+    assert_eq!(uncounted["items"].as_array().unwrap().len(), 1);
+    assert_eq!(uncounted["items"][0]["product"]["kind"], "vise");
+    let snapshot = invoke(&url, &["list", "--available", "--kind", "drill"], b"");
     let drill = &snapshot["items"][0];
-    assert_eq!(drill["stock"]["pending"], 3);
-    assert_eq!(drill["stock"]["available"], 0);
+    assert_eq!(drill["stock"]["pending"], 0);
+    assert_eq!(drill["stock"]["available"], 3);
+    assert_eq!(drill["stock"]["needs_count"], false);
     let confirmed = invoke(&url, &["count", drill["id"].as_str().unwrap(), "2"], b"");
     assert_eq!(confirmed["stock"]["available"], 2);
     assert_eq!(confirmed["stock"]["needs_count"], false);
@@ -381,6 +385,102 @@ esac
     assert!(text.contains("--profile human") && !text.contains("secret"));
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn install_and_replace_a_spare_with_no_slot_then_assign_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let shop = store(&dir).await;
+    shop.directory()
+        .from_bridge(
+            serde_json::from_value(json!({"machines":[
+                {"id":"mill","name":"Mill","available":false}
+            ]}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ctx = Context::new(shop).with_token(OP, Access::Operator).unwrap();
+    let server = api::start("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let url = format!("http://{}", server.local_addr());
+    invoke(
+        &url,
+        &[
+            "add",
+            "--id",
+            "bit",
+            "--kind",
+            "drill",
+            "--name",
+            "Stub drill",
+            "--quantity",
+            "3",
+        ],
+        b"",
+    );
+    let install = [
+        "install",
+        "bit",
+        "--machine",
+        "mill",
+        "--key",
+        "fit",
+        "--revision",
+        "1",
+    ];
+    let fitted = invoke(&url, &install, b"");
+    assert_eq!(fitted["unslotted"], json!(["mill"]));
+    assert_eq!(fitted["stock"]["available"], 2);
+    let swapped = invoke(
+        &url,
+        &[
+            "broke",
+            "bit",
+            "--machine",
+            "mill",
+            "--unslotted",
+            "--replace",
+        ],
+        b"",
+    );
+    assert_eq!(swapped["unslotted"], fitted["unslotted"]);
+    assert_eq!(swapped["stock"]["available"], 1);
+    assert_eq!(swapped["stock"]["broken"], 1);
+    let located = invoke(
+        &url,
+        &["assign-slot", "bit", "--machine", "mill", "--slot", "4"],
+        b"",
+    );
+    assert_eq!(located["stock"], swapped["stock"]);
+    assert_eq!(located["mounts"][0]["slot"], "T4");
+    assert_eq!(invoke(&url, &install, b""), fitted);
+    let spare = invoke(
+        &url,
+        &[
+            "broke",
+            "bit",
+            "--machine",
+            "mill",
+            "--slot",
+            "t04",
+            "--replace",
+        ],
+        b"",
+    );
+    assert_eq!(spare["stock"]["available"], 0);
+    assert_eq!(spare["stock"]["broken"], 2);
+    assert_eq!(spare["mounts"], located["mounts"]);
+    let events = invoke(&url, &["history", "bit"], b"");
+    assert_eq!(events["events"][4]["action"], "replaced_broken");
+    assert_eq!(
+        events["events"][4]["target"],
+        json!({"machine_id":"mill","slot":"T4"})
+    );
+    assert_eq!(
+        events["events"][2]["target"],
+        json!({"machine_id":"mill","slot":null})
+    );
+    server.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn already_installed_from_ramp_needs_no_invented_count_or_tool_number() {
     let dir = tempfile::tempdir().unwrap();
     let shop = store(&dir).await;
@@ -399,13 +499,14 @@ async fn already_installed_from_ramp_needs_no_invented_count_or_tool_number() {
     let batch = scanned(&receipt(
         "new",
         "delivery",
-        json!([{"item_name":"Spot drill","quantity":5}]),
+        json!([{"item_name":"Spot drill","quantity":null}]),
     ));
     let imported = apply_batch(&url, "receipt", &batch);
     let id = imported["lines"][0]["item_id"].as_str().unwrap();
     let before = invoke(&url, &["get", id], b"");
     assert_eq!(before["stock"]["available"], 0);
-    assert_eq!(before["stock"]["pending"], 5);
+    assert_eq!(before["stock"]["pending"], 0);
+    assert_eq!(before["stock"]["needs_count"], true);
     let seen = [
         "install",
         id,
@@ -612,7 +713,7 @@ async fn changed_ocr_split_charges_and_distinct_deliveries_are_reviewed() {
         apply_batch(&url, "alias", &split)["lines"][0]["decision"],
         "duplicate"
     );
-    assert_eq!(invoke(&url, &["get", id], b"")["stock"]["pending"], 2);
+    assert_eq!(invoke(&url, &["get", id], b"")["stock"]["available"], 2);
     let mut separate = scanned(&delivery("c", "card-1", "Face mill", 1));
     separate["lines"][0]["resolution"] = json!({"action":"distinct"});
     assert_eq!(
@@ -757,7 +858,7 @@ async fn late_charge_link_is_reviewable_and_links_copies_in_either_order() {
         assert_eq!(bound, preview);
         assert_eq!(scan(&live)["lines"], json!([]));
         assert_eq!(scan(&copy)["lines"], json!([]));
-        assert_eq!(invoke(&url, &["get", id], b"")["stock"]["pending"], 3);
+        assert_eq!(invoke(&url, &["get", id], b"")["stock"]["available"], 3);
         assert_eq!(invoke(&url, &["list"], b"")["cursor"], 1);
         let wrong = scan(&receipt("original", "changed-payment", lines));
         let check = invoke(

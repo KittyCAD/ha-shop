@@ -130,7 +130,7 @@ button.report {
 .fields :is(p, label) {
   margin: 0;
 }
-.fields :is(select, input),
+.fields :is(select, input:not([type="checkbox"])),
 #equipment-tools :is(select, input) {
   width: 100%;
   min-width: 0;
@@ -144,8 +144,9 @@ button.report {
   font-size: 0.9rem;
 }
 
-/* Maintenance's Equipment caption and text-only variant. */
-#equipment-tools {
+/* Use the Kit's record rows and leave full-size schematics to the detail. */
+#equipment-tools,
+#slot-tools {
   margin-block: var(--space-3);
 }
 #equipment-filters:not([open]) .kit-filter-fields {
@@ -153,32 +154,41 @@ button.report {
 }
 #equipment-tools [open] .kit-filter-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
 }
-#equipment-tools label {
+#equipment-tools label,
+#slot-tools label {
   margin: 0;
 }
-.equipment-grid {
-  padding-top: var(--space-3);
+#slot-tools .kit-filter-search {
+  grid-column: 1/-1;
+}
+#slot-tools :is(input, select) {
+  width: 100%;
+  min-width: 0;
+}
+#slot-tools .kit-filter-search label:first-child {
+  flex: 2;
+}
+#slot-tools .kit-filter-search label:last-child {
+  flex: 0 1 9rem;
+}
+#slot-count,
+#result-count {
+  margin: 0;
+  font: 550 0.875rem/1.4 var(--font-ui);
+  font-variant-numeric: tabular-nums;
 }
 a.equipment-card {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-2);
   min-width: 0;
   color: inherit;
-  text-align: start;
-  text-decoration: none;
   line-height: 1.35;
 }
-.equipment-card.without-photo {
-  grid-column: 1/-1;
-  min-height: var(--control-size);
-  padding-block-end: var(--space-3);
-  border-bottom: 1px solid var(--line);
+.equipment-card .kit-row-media {
+  width: clamp(3.25rem, 15vw, 4.75rem);
 }
-.equipment-grid:has(.without-photo) {
-  row-gap: var(--space-3);
+.equipment-card .kit-row-status {
+  font-size: 0.875rem;
 }
 .equipment-card-name,
 .equipment-card-meta {
@@ -194,8 +204,8 @@ a.equipment-card {
   font-weight: 400;
   margin-top: 4px;
 }
-.equipment-card > .kit-status-badge {
-  justify-self: start;
+.equipment-card .kit-row-status .equipment-card-meta {
+  margin: 0;
 }
 .free strong {
   color: var(--ink);

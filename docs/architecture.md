@@ -25,8 +25,10 @@ Home Assistant panel / action -> HA companion         read-only consumers
   actor and optional note. Undo is another event and checks for slot conflicts.
   Receipts and product changes are not silently reversed by stock undo.
 - **Intake** stages the same transaction used by apply and rolls it back.
-  Received quantities are not on-hand stock. Only reviewed product attributes
-  and hashed references go into the database.
+  Each distinct, reviewed quantity adds available stock once. Missing
+  quantities leave the bin in need of a count. The preview digest binds
+  this behavior; the source ledger and committed retries survive upgrades.
+  Only reviewed item fields and hashed references enter Shop.
 
 A single service owns a WAL database on local persistent storage. The writer
 takes a SQLite immediate transaction before checking keys, revisions and
@@ -64,8 +66,11 @@ table holds at most one pending position per (machine, inventory record). A
 later assignment deletes it and claims a numbered position in one transaction.
 The snapshot, machine projection, change feed and counts include observations.
 Breaking or removing a pending piece targets its machine with no slot, never a
-wildcard. An observation is not a receipt confirmation. Neither it nor an
-assignment debits a bin. Serial cardinality includes both known and pending
+wildcard. Installing an available piece debits one spare with or without a
+slot. Observing an extra piece or assigning its position later does not.
+An identical replacement moves one spare to broken in the totals while the
+mount remains unchanged. Only the selected bin changes; undo restores both
+counts in a single event. Serial cardinality includes known and pending
 locations. A selected live tool may carry a type precondition checked against
 the current table, not the inventory revision. Cutter types do not belong to
 holders; disappearing numbers still require review for both.

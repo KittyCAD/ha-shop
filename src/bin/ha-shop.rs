@@ -160,7 +160,7 @@ enum Command {
         #[command(flatten)]
         body: Input,
     },
-    /// Mark one piece broken. Set both machine and slot for a mounted tool.
+    /// Mark one spare or one specific mounted piece broken.
     #[command(alias = "break")]
     Broke {
         #[command(flatten)]
@@ -169,6 +169,9 @@ enum Command {
         machine: Option<String>,
         #[arg(long,requires="machine",value_parser=valid_id)]
         slot: Option<String>,
+        /// An identical spare has already replaced this mounted piece.
+        #[arg(long, requires = "machine")]
+        replace: bool,
         /// Break the observed piece with no known tool number, not a spare.
         #[arg(long, requires = "machine", conflicts_with = "slot")]
         unslotted: bool,
@@ -187,7 +190,7 @@ enum Command {
         change: Change,
         quantity: u32,
     },
-    /// Install one spare, or record a piece already on the machine.
+    /// Move one spare to a machine. Omit --slot to add the position later.
     Install {
         #[command(flatten)]
         placement: Placement,
@@ -253,7 +256,7 @@ enum Ramp {
     Scan(intake::Scan),
     /// Propose changes from a sanitized batch without modifying inventory.
     Preview(Input),
-    /// Atomically import only the reviewed batch, initially pending a count.
+    /// Credit reviewed quantities once. Only unknown quantities need counting.
     Apply {
         #[command(flatten)]
         body: Input,
@@ -725,18 +728,21 @@ async fn main() -> Result<()> {
             machine,
             slot,
             unslotted,
+            replace,
         } => {
             ensure!(
                 machine.is_none() || slot.is_some() || unslotted,
                 "specify --slot or --unslotted with --machine"
             );
-            api.change(
-                change,
-                Action::Break {
-                    mount: machine.map(|machine_id| Location { machine_id, slot }),
-                },
-            )
-            .await
+            let mount = machine.map(|machine_id| Location { machine_id, slot });
+            let action = if replace {
+                Action::ReplaceBroken {
+                    mount: mount.context("replacement requires a machine")?,
+                }
+            } else {
+                Action::Break { mount }
+            };
+            api.change(change, action).await
         }
         Command::Count { change, quantity } => api.change(change, Action::Count { quantity }).await,
         Command::Receive { change, quantity } => {
@@ -749,20 +755,14 @@ async fn main() -> Result<()> {
             placement: p,
             already_installed,
         } => {
+            let mount = Location {
+                machine_id: p.machine,
+                slot: p.slot,
+            };
             let action = if already_installed {
-                Action::AlreadyInstalled {
-                    mount: Location {
-                        machine_id: p.machine,
-                        slot: p.slot,
-                    },
-                }
+                Action::AlreadyInstalled { mount }
             } else {
-                Action::Install {
-                    mount: Mount {
-                        machine_id: p.machine,
-                        slot: p.slot.context("specify --slot to install a spare")?,
-                    },
-                }
+                Action::Install { mount }
             };
             api.change(p.change, action).await
         }
