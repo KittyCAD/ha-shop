@@ -1051,8 +1051,11 @@ async def test_back_during_a_save_preserves_the_next_edit(page: Page) -> None:
         await expect(dialog).to_be_hidden()
         await page.get_by_role("link", name="Square end mill").click()
         await dialog.get_by_role("button", name="Report broken").click()
+        which = dialog.get_by_role("combobox", name="Which piece?")
+        await which.select_option("spare")
         await note.fill("Chipped flute")
     await expect(page.locator('[data-item="bit"]')).to_contain_text("1 broken")
+    await expect(which).to_have_value("spare")
     await expect(note).to_have_value("Chipped flute")
     await expect(submit).to_be_enabled()
 
@@ -1063,22 +1066,12 @@ async def test_delayed_inventory_refresh_drops_a_removed_holder(
     await page.get_by_role("link", name="Machines", exact=True).click()
     await page.get_by_role("link", name="Mill 01").click()
     # A second operator removes the holder, with no change to Haas telemetry.
-    async with aiohttp.ClientSession(
-        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
-    ) as session:
-        async with session.get("/v1/inventory/taper") as current:
-            etag = current.headers["ETag"]
-        async with session.post(
-            "/v1/inventory/taper/events",
-            headers={"Idempotency-Key": "remove-holder", "If-Match": etag},
-            json={
-                "change": {
-                    "action": "remove",
-                    "mount": {"machine_id": "mill", "slot": "T4"},
-                }
-            },
-        ) as response:
-            assert response.status == 200, await response.text()
+    await change_bin(
+        service,
+        "remove-holder",
+        "taper",
+        {"action": "remove", "mount": {"machine_id": "mill", "slot": "T4"}},
+    )
     refresh = page.get_by_role("button", name="Refresh inventory")
     dialog = page.get_by_role("dialog")
     holder = dialog.get_by_text("With ER32 collet chuck")
@@ -1293,25 +1286,34 @@ async def test_return_cutter_is_not_a_broken_or_removed_holder(page: Page) -> No
     await expect(page.locator("#item-bit")).not_to_contain_text("broken")
 
 
+async def change_bin(
+    service: str, key: str, item_id: str, change: dict[str, object]
+) -> None:
+    """Make a concurrent operator change against the actual service."""
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as session:
+        async with session.get(f"/v1/inventory/{item_id}") as current:
+            etag = current.headers["ETag"]
+        async with session.post(
+            f"/v1/inventory/{item_id}/events",
+            headers={"Idempotency-Key": key, "If-Match": etag},
+            json={"change": change},
+        ) as response:
+            assert response.status == 200, await response.text()
+
+
 async def test_two_machines_one_bin_never_guesses_the_piece(
     page: Page,
     service: str,
 ) -> None:
-    async with aiohttp.ClientSession(
-        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
-    ) as session:
-        for mount in [{"machine_id": "mill", "slot": "T4"}, {"machine_id": "lathe"}]:
-            async with session.get("/v1/inventory/bit") as current:
-                etag = current.headers["ETag"]
-            async with session.post(
-                "/v1/inventory/bit/events",
-                headers={
-                    "Idempotency-Key": "pair-" + mount["machine_id"],
-                    "If-Match": etag,
-                },
-                json={"change": {"action": "install", "mount": mount}},
-            ) as response:
-                assert response.status == 200, await response.text()
+    for mount in [{"machine_id": "mill", "slot": "T4"}, {"machine_id": "lathe"}]:
+        await change_bin(
+            service,
+            "pair-" + mount["machine_id"],
+            "bit",
+            {"action": "install", "mount": mount},
+        )
     await page.get_by_role("button", name="Refresh inventory").click()
     row = page.locator('[data-item="bit"]')
     await expect(row).to_contain_text("2 available")
@@ -1387,3 +1389,142 @@ async def test_swap_cannot_outlive_the_report_that_allowed_it(page: Page) -> Non
     await dialog.get_by_role("button", name="Report broken").click()
     await expect(dialog.get_by_role("checkbox")).to_have_count(0)
     await expect(dialog.get_by_role("button", name="Mark broken")).to_be_enabled()
+
+
+async def test_same_named_machines_with_identical_tools(
+    page: Page, service: str
+) -> None:
+    for machine_id in ("mill", "lathe"):
+        await change_bin(
+            service,
+            "pair-" + machine_id,
+            "bit",
+            {"action": "install", "mount": {"machine_id": machine_id, "slot": "T4"}},
+        )
+
+    async def twins(route: Route) -> None:
+        response = await route.fetch()
+        fleet = await response.json()
+        for machine in fleet["machines"]:
+            machine.update(name="Shop", model="Example")
+        await route.fulfill(json=fleet)
+
+    await page.route("**/v1/machines", twins)
+    await page.get_by_role("button", name="Refresh inventory").click()
+    machine = page.get_by_role("combobox", name="Machine", exact=True)
+    await expect(machine).to_contain_text("Shop (mill)")
+    await expect(machine).to_contain_text("Shop (lathe)")
+    row = page.locator("#item-bit")
+    await row.click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_role("button", name="Report broken").click()
+    await dialog.get_by_role("combobox", name="Which piece?").select_option(
+        label="Shop (lathe) · T4"
+    )
+    async with page.expect_request("**/v1/inventory/bit/events") as writing:
+        await dialog.get_by_role("button", name="Mark broken").click()
+    payload = (await writing.value).post_data_json
+    assert payload is not None
+    assert payload["change"]["mount"] == {
+        "machine_id": "lathe",
+        "slot": "T4",
+    }
+    await expect(row).to_contain_text("1 broken")
+    await expect(row).to_contain_text("Shop (mill) · T4")
+    await expect(row).not_to_contain_text("lathe")
+
+
+async def test_a_spare_does_not_depend_on_haas(page: Page) -> None:
+    dialog = page.get_by_role("dialog")
+    refresh = page.get_by_role("button", name="Refresh inventory")
+    note = dialog.get_by_label("Note (optional)")
+    async with pending_response(page, "**/v1/machines", refresh, "offline"):
+        await page.locator("#item-cut").click()
+        await dialog.get_by_role("button", name="Report broken").click()
+        await dialog.get_by_role("combobox", name="Which piece?").select_option("spare")
+        await note.fill("Chipped in bin")
+    await expect(refresh).to_be_enabled()
+    await expect(note).to_have_value("Chipped in bin")
+    await dialog.get_by_role("button", name="Mark broken").click()
+    await expect(page.locator("#notice")).to_contain_text("Spare · Drawer B4")
+    await page.locator("#item-cut").click()
+    entry = dialog.locator(".kit-activity-feed li").first
+    await expect(entry).to_contain_text("Chipped in bin")
+    await expect(entry).to_contain_text("Mounted: Mill 01 · T5")
+
+
+async def test_picker_rechecks_an_unmounted_candidate(page: Page, service: str) -> None:
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    await change_bin(service, "retire-bit", "bit", {"action": "retire"})
+    dialog = page.get_by_role("dialog")
+    refresh = page.get_by_role("button", name="Refresh inventory")
+    option = dialog.get_by_role("option", name="Carbide drill")
+    picker = dialog.get_by_role("combobox")
+    async with pending_response(page, "**/v1/inventory?*", refresh):
+        await page.locator("#slot-T4").click()
+        await dialog.get_by_role("button", name="Pair inventory").click()
+        await picker.fill("DR06")
+        await expect(option).to_be_visible()
+    await expect(refresh).to_be_enabled()
+    await option.click()
+    await expect(dialog).to_contain_text("Stock changed")
+    await expect(picker).to_have_value("DR06")
+    await expect(option).to_have_count(0)
+    await expect(dialog.get_by_role("button", name="Use 1 spare")).to_have_count(0)
+    await picker.fill("3mm")
+    await dialog.get_by_role("option", name="Spot drill").click()
+    await expect(dialog.get_by_role("button", name="Use 1 spare")).to_be_enabled()
+
+
+async def test_table_finds_serial_sku_and_size_without_confusing_pockets(
+    page: Page, service: str
+) -> None:
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as session:
+        item = {
+            "id": "reamer",
+            "product": {
+                "id": "reamer",
+                "name": "Stub reamer",
+                "kind": "reamer",
+                "manufacturer": "Sample",
+                "part_number": "3801",
+                "geometry": {"diameter_mm": 6.35},
+            },
+            "details": {"serial": "5409"},
+            "quantity": 1,
+        }
+        async with session.post(
+            "/v1/inventory", headers={"Idempotency-Key": "new-reamer"}, json=item
+        ) as response:
+            assert response.status == 200, await response.text()
+    await change_bin(
+        service,
+        "install-reamer",
+        "reamer",
+        {"action": "install", "mount": {"machine_id": "mill", "slot": "T12"}},
+    )
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(page.locator("#item-reamer")).to_be_visible()
+    await page.get_by_role("link", name="Machines", exact=True).click()
+    await page.get_by_role("link", name="Mill 01").click()
+    search = page.get_by_role("searchbox", name="Find tool")
+    for query in (
+        "12",
+        "t012",
+        "p1",
+        "pocket 1",
+        "3801",
+        "5409",
+        "6.350 mm",
+        "reamer 6.35mm",
+    ):
+        await search.fill(query)
+        await expect(page.locator("[data-slot]:visible")).to_have_attribute(
+            "data-slot", "T12"
+        )
+    for query in ("T1", "p12", "6mm"):
+        await search.fill(query)
+        await expect(page.locator("[data-slot]:visible")).to_have_count(0)

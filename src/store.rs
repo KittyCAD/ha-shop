@@ -732,15 +732,9 @@ async fn intake(
                 unslotted: BTreeSet::new(),
             }
         };
-        // Choosing a bin resolves ambiguity, never a contradictory part or kind.
-        let wrong_product = found.as_ref().is_some_and(|id| id != &item.product.id)
-            || spec
-                .part_key()
-                .zip(item.product.part_key())
-                .is_some_and(|(a, b)| a != b);
         if item.stock.retired
-            || item.product.kind != spec.kind
-            || wrong_product
+            || spec.conflicts_with(&item.product)
+            || found.as_ref().is_some_and(|id| id != &item.product.id)
             || (line.item_id.is_none() && item.stock.details.serial.is_some())
         {
             lines.push(Proposed {

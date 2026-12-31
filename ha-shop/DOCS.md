@@ -103,7 +103,7 @@ alter counts or write to the controller.
 
 Open the slot, select **Report broken**, then **Mark broken**. The holder
 stays paired. If you've already installed an identical spare, check
-**Replaced with an identical spare** before saving. From Inventory, select
+**Replaced with an identical spare**, then **Log swap**. From Inventory, select
 which piece only if asked. **Undo break** corrects a mistake; **Request
 reorder** flags the item without placing an order.
 

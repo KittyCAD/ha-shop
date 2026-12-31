@@ -561,12 +561,15 @@ async fn explicit_bin_can_resolve_ambiguity_but_cannot_change_the_purchased_prod
     let wrong = create(&store, "vise", Kind::Vise, 1).await;
     let drill = create(&store, "drill", Kind::SpotDrill, 2).await;
     let mut line = line(7);
-    for (key, part, dest) in [
-        ("wrong-kind", None, "vise"),
-        ("wrong-sku", Some("new"), "drill"),
-        ("other-product", Some("vise"), "drill"),
+    for (key, maker, part, dest) in [
+        ("wrong-number-only", None, Some("SP-06"), "drill"),
+        ("wrong-maker-only", Some("Other"), None, "drill"),
+        ("wrong-kind", Some("Acme"), None, "vise"),
+        ("wrong-sku", Some("Acme"), Some("new"), "drill"),
+        ("other-product", Some("Acme"), Some("vise"), "drill"),
     ] {
         line.item_id = Some(dest.into());
+        line.manufacturer = maker.map(str::to_owned);
         line.part_number = part.map(str::to_owned);
         let batch = RampBatch {
             lines: vec![line.clone()],
@@ -584,7 +587,8 @@ async fn explicit_bin_can_resolve_ambiguity_but_cannot_change_the_purchased_prod
     }
     assert_eq!(store.get("vise").await.unwrap(), wrong);
     assert_eq!(store.get("drill").await.unwrap(), drill);
-    line.part_number = Some("Drill".into());
+    line.manufacturer = Some(" ACME ".into());
+    line.part_number = Some(" Drill ".into());
     let batch = RampBatch { lines: vec![line] };
     let preview = store.preview(&batch).await.unwrap();
     assert_eq!(preview.lines[0].decision, Decision::Match);

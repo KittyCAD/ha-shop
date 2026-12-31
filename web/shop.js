@@ -22,6 +22,7 @@ import {
 } from "./assembly.js";
 import { indexParts, searchCatalog } from "./search.js";
 import {
+  displayFleet,
   equipmentCard,
   link,
   locationText,
@@ -359,7 +360,7 @@ class ShopPanel extends HTMLElement {
         <nav id="views" hidden></nav>
         <section id="inventory" aria-label="Inventory" hidden>
           <div id="equipment-tools" class="kit-filter-toolbar">
-            <div class="kit-filter-search"><label>Search inventory<input id="search" type="search" placeholder="Name, part, or location" autocomplete="off"></label></div>
+            <div class="kit-filter-search"><label>Search inventory<input id="search" type="search" placeholder="Name, part, bin" autocomplete="off"></label></div>
             <details id="equipment-filters" class="kit-disclosure">
               <summary>Filters</summary>
               <div class="kit-filter-fields">
@@ -691,12 +692,13 @@ class ShopPanel extends HTMLElement {
     this.#setRefreshing(true);
     this.#get("problem").hidden = true;
     try {
-      const [info, snapshot, fleet] = await Promise.all([
+      const [info, snapshot, rawFleet] = await Promise.all([
         this.#request("system"),
         this.#request("inventory?include_retired=true"),
         this.#request("machines"),
       ]);
       if (generation !== this.#generation || !this.isConnected) return;
+      const fleet = displayFleet(rawFleet);
       const first = !this.#auth;
       const accessChanged = info.access !== this.#role;
       const previous = this.#fleet;
@@ -1244,7 +1246,8 @@ class ShopPanel extends HTMLElement {
     );
   }
 
-  #partPicker(parent, machine, slot, onChoose) {
+  #partPicker(parent, machine, slot, onChoose, initialQuery = "") {
+    let lastQuery = initialQuery;
     // Keep labels and search terms on the same snapshot across a slow refresh.
     const index = this.#searchIndex;
     const wanted = reportedKind(slot?.report);
@@ -1280,7 +1283,7 @@ class ShopPanel extends HTMLElement {
         : slot?.cutter
           ? "Find a holder"
           : "Find inventory",
-      null,
+      initialQuery,
       {
         type: "search",
         hint: "Name or part number",
@@ -1303,8 +1306,9 @@ class ShopPanel extends HTMLElement {
     }
     const picker = createSearchPicker(parent, {
       label: "Matching inventory",
-      search: (query) =>
-        searchCatalog(candidates, query, index).map((item) => ({
+      search: (query) => {
+        lastQuery = query;
+        return searchCatalog(candidates, query, index).map((item) => ({
           id: item.id,
           label: item.product.name,
           description: join(
@@ -1317,10 +1321,30 @@ class ShopPanel extends HTMLElement {
                 ? "Needs count"
                 : item.stock.available + " available",
           ),
-        })),
+        }));
+      },
       onSelect: (option) => {
         const chosen = candidates.find((i) => i.id === option.id);
         if (!chosen) return;
+        // A response can land after this list opens. Never turn an old row
+        // into a different quantity or retired selection under a finger.
+        if (
+          !this.#items.some(
+            (i) => i.id === chosen.id && i.revision === chosen.revision,
+          )
+        ) {
+          const focused = this.#root.activeElement === field;
+          const warning = el(
+            "p",
+            "warning",
+            "Stock changed. Check the updated results.",
+          );
+          warning.role = "status";
+          parent.replaceChildren(warning);
+          this.#partPicker(parent, machine, slot, onChoose, lastQuery);
+          if (focused) parent.querySelector("input")?.focus();
+          return;
+        }
         field.blur();
         parent.hidden = true;
         onChoose(
@@ -1884,6 +1908,14 @@ class ShopPanel extends HTMLElement {
             );
           if (event.note) row.append(el("p", null, event.note));
           const s = event.item.stock;
+          const others = positions(event.item)
+            .filter(
+              (m) =>
+                !event.target ||
+                m.machine_id !== event.target.machine_id ||
+                (m.slot ?? null) !== (event.target.slot ?? null),
+            )
+            .map((m) => place(m, this.#fleet.machines));
           row.append(
             el(
               "p",
@@ -1893,14 +1925,7 @@ class ShopPanel extends HTMLElement {
                 s.broken ? s.broken + " broken" : "",
                 s.needs_count ? "Needs count" : "",
                 s.needs_count && s.pending ? s.pending + " purchased" : "",
-                ...positions(event.item)
-                  .filter(
-                    (m) =>
-                      !event.target ||
-                      m.machine_id !== event.target.machine_id ||
-                      (m.slot ?? null) !== (event.target.slot ?? null),
-                  )
-                  .map((m) => place(m, this.#fleet.machines)),
+                others.length ? "Mounted: " + others.join(", ") : "",
               ),
             ),
           );
@@ -2445,7 +2470,9 @@ class ShopPanel extends HTMLElement {
         const selected = fixed ?? target?.value;
         const mount = selected && mounts[selected];
         const machine =
-          mount && this.#fleet.machines.find((m) => m.id === mount.machine_id);
+          mount &&
+          this.#fleet.status === "current" &&
+          this.#fleet.machines.find((m) => m.id === mount.machine_id);
         replacement = null;
         if (machine) {
           if (!mount.slot || role(item.product.kind) === "fixture")
@@ -2458,7 +2485,8 @@ class ShopPanel extends HTMLElement {
               replacement = slot;
           }
         }
-        form.dataset.pairing = mount?.machine_id ?? "";
+        if (mount) form.dataset.pairing = mount.machine_id;
+        else delete form.dataset.pairing;
         form.dataset.part = item.id;
         option.hidden = swap.disabled = !replacement;
         swap.checked = false;

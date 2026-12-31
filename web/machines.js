@@ -2,6 +2,21 @@ import { createStatusBadge, isPlainNavigationClick } from "./kit.js";
 import { assembly, slotsFor } from "./assembly.js";
 import { indexParts, searchSlots } from "./search.js";
 
+// Haas IDs are unique; the names on two identical mills might not be.
+// Keep the ID as the only key. Disambiguate labels on our presentation copy.
+export function displayFleet(fleet) {
+  const key = (m) => m.name.trim().replace(/\s+/g, " ").toLowerCase();
+  const counts = new Map();
+  for (const m of fleet.machines)
+    counts.set(key(m), (counts.get(key(m)) ?? 0) + 1);
+  return {
+    ...fleet,
+    machines: fleet.machines.map((m) =>
+      counts.get(key(m)) > 1 ? { ...m, name: m.name + " (" + m.id + ")" } : m,
+    ),
+  };
+}
+
 function element(tag, cls, text) {
   const e = document.createElement(tag);
   e.className = cls;

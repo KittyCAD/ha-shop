@@ -92,8 +92,9 @@ for comparison across attachments. Legacy receipt keys continue to work.
    original line position, not the description. Reordered OCR content needs human
    review. The exact normalized manufacturer + part number can match one bin;
    never infer placement, serial number, geometry or a machine slot from a SKU.
-   Specify an existing `item_id` to resolve an ambiguous bin by hand. Limit
-   each reviewed file to 500 lines and 1 MiB. Keep batches private.
+   Specify an existing `item_id` to resolve an ambiguous bin by hand. A
+   conflicting kind, manufacturer or part number still blocks the import.
+   Limit each reviewed file to 500 lines and 1 MiB. Keep batches private.
 3. Preview the reviewed JSON. This transaction is rolled back. The result for
    each zero-based line is `new`, `match`, `duplicate` or `conflict`.
 

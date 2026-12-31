@@ -343,12 +343,31 @@ fn take(from: &mut u32) -> Result<(), Error> {
 }
 
 impl Product {
+    fn normalized(value: &str) -> String {
+        value.trim().to_lowercase()
+    }
+
     pub fn part_key(&self) -> Option<String> {
         Some(format!(
             "{}\n{}",
-            self.manufacturer.as_deref()?.trim().to_lowercase(),
-            self.part_number.as_deref()?.trim().to_lowercase()
+            Self::normalized(self.manufacturer.as_deref()?),
+            Self::normalized(self.part_number.as_deref()?)
         ))
+    }
+
+    /// Explicit bin choices may fill gaps, but never override a known field.
+    pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
+        self.kind != other.kind
+            || [
+                (&self.manufacturer, &other.manufacturer),
+                (&self.part_number, &other.part_number),
+            ]
+            .into_iter()
+            .any(|(left, right)| {
+                left.as_deref()
+                    .zip(right.as_deref())
+                    .is_some_and(|(a, b)| Self::normalized(a) != Self::normalized(b))
+            })
     }
     pub fn validate(&self) -> Result<(), Error> {
         identifier(&self.id)?;

@@ -154,7 +154,7 @@ button.report {
 }
 #equipment-tools [open] .kit-filter-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.5rem), 1fr));
 }
 #equipment-tools label,
 #slot-tools label {

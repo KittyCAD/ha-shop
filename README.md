@@ -31,7 +31,7 @@ credentials in Home Assistant.
   **Return to stock** puts a usable piece back in the bin.
 - For a failed cutter, open its slot and choose **Report broken → Mark broken**.
   The holder stays put. If you already fitted an identical spare, check the
-  replacement option. You can also start from inventory and select a piece
+  replacement option and tap **Log swap**. From inventory, select a piece
   when more than one is possible. Undo mistakes, repair or discard broken
   pieces, and flag reorders without placing an order.
 - Applying reviewed Ramp lines adds the stated quantities to available stock.
