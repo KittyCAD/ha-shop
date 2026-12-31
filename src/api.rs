@@ -339,7 +339,7 @@ async fn preview(req: Request, body: TypedBody<RampBatch>) -> Result<Reply<Previ
         req.context().store.preview(&body.into_inner()).await?,
     ))
 }
-/// Apply a reviewed batch atomically. Receipt lines never increase usable stock.
+/// Apply a reviewed batch atomically. New known quantities increase available stock once.
 #[endpoint {method=POST,path="/v1/imports",tags=["imports"]}]
 async fn apply_import(req: Request, body: TypedBody<Apply>) -> Result<Reply<Preview>, HttpError> {
     Ok(reply(

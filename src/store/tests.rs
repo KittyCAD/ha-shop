@@ -60,7 +60,7 @@ fn position(machine: &str, slot: &str) -> Mount {
 }
 fn install(machine: &str, slot: &str) -> Action {
     Action::Install {
-        mount: position(machine, slot),
+        mount: position(machine, slot).into(),
     }
 }
 fn broken() -> Action {
@@ -161,6 +161,171 @@ async fn break_in_spindle_preserves_holder_and_spares_even_when_another_machine_
     assert_eq!(restored.stock, drill.stock);
     assert_eq!(restored.revision, drill.revision + 2);
     assert_eq!(store.summary().await.unwrap().mounted, 3);
+}
+
+#[tokio::test]
+async fn machine_only_install_is_one_debit_and_cannot_claim_a_live_tool() {
+    let (_dir, store) = setup().await;
+    store
+        .directory()
+        .from_bridge(
+            serde_json::from_value(serde_json::json!({"machines":[
+                {"id":"mill","name":"Mill","available":false}
+            ]}))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let item = create(&store, "drill", Kind::Drill, 3).await;
+    let machine = |id: &str| model::Location {
+        machine_id: id.into(),
+        slot: None,
+    };
+    let install_one = Action::Install {
+        mount: machine("mill"),
+    };
+    let mut live = change(install_one.clone());
+    live.expected_tool = Some(model::ExpectedTool { tool_type: None });
+    assert!(matches!(
+        store
+            .record(write("live"), &item.id, item.revision, &live)
+            .await,
+        Err(Invalid(_))
+    ));
+    assert!(
+        act(
+            &store,
+            &item,
+            "unknown",
+            Action::Install {
+                mount: machine("gone")
+            }
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(store.get("drill").await.unwrap(), item);
+    let pending = act(&store, &item, "install", install_one.clone())
+        .await
+        .unwrap();
+    assert_eq!(pending.stock.available, 2);
+    for duplicate in [install_one, install("mill", "T4"), already("mill", None)] {
+        assert!(matches!(
+            act(&store, &pending, "duplicate", duplicate).await,
+            Err(Conflict(_))
+        ));
+    }
+    let holder = create(&store, "holder", Kind::Holder, 1).await;
+    let holder = act(&store, &holder, "fit-holder", install("mill", "T4"))
+        .await
+        .unwrap();
+    let cutter = create(&store, "other", Kind::EndMill, 1).await;
+    let cutter = act(&store, &cutter, "occupy", install("mill", "T4"))
+        .await
+        .unwrap();
+    let locate = Action::AssignSlot {
+        mount: position("mill", "T4"),
+    };
+    assert!(matches!(
+        act(&store, &pending, "assign", locate.clone()).await,
+        Err(Conflict(_))
+    ));
+    assert_eq!(store.get("drill").await.unwrap(), pending);
+    act(
+        &store,
+        &cutter,
+        "return",
+        Action::Remove {
+            mount: position("mill", "T4").into(),
+        },
+    )
+    .await
+    .unwrap();
+    let located = act(&store, &pending, "assign", locate).await.unwrap();
+    assert_eq!(located.stock, pending.stock);
+    assert!(located.unslotted.is_empty());
+    let back = act(
+        &store,
+        &located,
+        "back",
+        Action::Remove {
+            mount: position("mill", "T4").into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(back.stock, item.stock);
+    assert_eq!(store.get("holder").await.unwrap(), holder);
+}
+
+#[tokio::test]
+async fn replacement_is_atomic_replayable_and_reversible_without_repairing_a_slot() {
+    let (_dir, store) = setup().await;
+    let report = |kind: &str| {
+        serde_json::from_value(serde_json::json!({"machines":[
+            {"id":"mill","name":"Mill","available":true,"last_seen":crate::support::last_seen(),
+             "tools":{"table_kind":"mill","raw_slot_count":1,"unassigned_tool_count":0,
+                "tools":[{"tool_id":"4","pocket":0,"state":"active","tool_type":kind}]}}
+        ]}))
+        .unwrap()
+    };
+    store
+        .directory()
+        .from_bridge(report("Drill"))
+        .await
+        .unwrap();
+    let drill = create(&store, "bit", Kind::Drill, 2).await;
+    let holder = create(&store, "holder", Kind::Holder, 1).await;
+    let holder = act(&store, &holder, "fit", install("mill", "T4"))
+        .await
+        .unwrap();
+    let fitted = act(&store, &drill, "load", install("mill", "T4"))
+        .await
+        .unwrap();
+    let swap = Action::ReplaceBroken {
+        mount: position("mill", "04").into(),
+    };
+    let mut request = change(swap.clone());
+    request.expected_tool = Some(model::ExpectedTool {
+        tool_type: Some("Drill".into()),
+    });
+    let replace = || store.record(write("swap"), "bit", fitted.revision, &request);
+    store.directory().from_bridge(report("Tap")).await.unwrap();
+    assert!(matches!(replace().await, Err(Conflict(_))));
+    assert!(matches!(
+        act(&store, &fitted, "blind", swap.clone()).await,
+        Err(Conflict(_))
+    ));
+    assert_eq!(store.get("bit").await.unwrap(), fitted);
+    store
+        .directory()
+        .from_bridge(report("Drill"))
+        .await
+        .unwrap();
+    let swapped = replace().await.unwrap();
+    assert_eq!(replace().await.unwrap(), swapped);
+    assert!(matches!(
+        act(&store, &swapped, "again", swap).await,
+        Err(Conflict(_))
+    ));
+    assert_eq!(swapped.stock.available, 0);
+    assert_eq!(swapped.stock.broken, 1);
+    assert_eq!(swapped.mounts, fitted.mounts);
+    assert_eq!(store.get("holder").await.unwrap(), holder);
+    let history = store.changes(Some("bit"), 0, 20).await.unwrap();
+    assert_eq!(history.events.len(), 3);
+    let restored = act(
+        &store,
+        &swapped,
+        "undo",
+        Action::Undo {
+            sequence: history.next_cursor,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.stock, fitted.stock);
+    assert_eq!(restored.mounts, fitted.mounts);
 }
 
 #[tokio::test]
@@ -298,13 +463,10 @@ async fn preview_is_pure_and_review_is_bound_to_lines_matches_and_revisions() {
             .all(|l| l.decision == Decision::Duplicate)
     );
     let item = store.get(&saved.lines[0].item_id).await.unwrap();
-    assert_eq!(item.stock.available, 0);
-    assert_eq!(item.stock.pending, 5);
+    // A known quantity can be used even with another missing line.
+    assert_eq!(item.stock.available, 5);
+    assert_eq!(item.stock.pending, 0);
     assert!(item.stock.needs_count);
-    assert!(matches!(
-        act(&store, &item, "break", broken()).await,
-        Err(Conflict(_))
-    ));
     assert!(matches!(
         act(&store, &item, "reverse", Action::Undo { sequence: 2 }).await,
         Err(Conflict(_))
@@ -353,6 +515,47 @@ async fn preview_is_pure_and_review_is_bound_to_lines_matches_and_revisions() {
     assert_eq!(store.get(&item.id).await.unwrap(), counted);
 }
 #[tokio::test]
+async fn reviewed_invoices_add_once_even_after_a_correction_and_missing_quantity() {
+    let (_dir, store) = setup().await;
+    let mut unknown = line(1);
+    unknown.quantity = None;
+    let batch = RampBatch {
+        lines: vec![unknown, line(2), line(2)],
+    };
+    let preview = store.preview(&batch).await.unwrap();
+    let id = &preview.lines[0].item_id;
+    // A pending-only preview from the previous release didn't authorize crediting stock.
+    let prior = crate::digest(serde_json::to_vec(&(&batch, &preview.lines, [1, 1])).unwrap());
+    let mut request = Apply {
+        batch,
+        review: prior,
+    };
+    assert!(matches!(
+        store.import(write("legacy"), &request).await,
+        Err(Conflict(_))
+    ));
+    assert_eq!(store.summary().await.unwrap().records, 0);
+    request.review = preview.review;
+    store.import(write("intake"), &request).await.unwrap();
+    let item = store.get(id).await.unwrap();
+    assert!(item.stock.needs_count);
+    assert_eq!(item.stock.available, 5);
+    let corrected = act(&store, &item, "count", Action::Count { quantity: 3 })
+        .await
+        .unwrap();
+    store.import(write("intake"), &request).await.unwrap();
+    assert_eq!(store.get(id).await.unwrap(), corrected);
+    request.batch.lines.push(line(3));
+    request.review = store.preview(&request.batch).await.unwrap().review;
+    store.import(write("later"), &request).await.unwrap();
+    let result = store.get(id).await.unwrap();
+    assert_eq!(result.stock.available, 8);
+    assert_eq!(result.stock.pending, 0);
+    assert!(!result.stock.needs_count);
+    assert_eq!(result.revision, corrected.revision + 1);
+}
+
+#[tokio::test]
 async fn do_not_guess_which_bin_matches_a_receipt() {
     let (_dir, store) = setup().await;
     let mut bin = stock("A", Kind::SpotDrill, 1);
@@ -380,9 +583,9 @@ async fn do_not_guess_which_bin_matches_a_receipt() {
         )
         .await
         .unwrap();
-    assert_eq!(store.get("A").await.unwrap().stock.pending, 0);
-    assert_eq!(store.get("B").await.unwrap().stock.pending, 5);
-    assert_eq!(store.summary().await.unwrap().available, 2);
+    assert_eq!(store.get("A").await.unwrap().stock.available, 1);
+    assert_eq!(store.get("B").await.unwrap().stock.available, 6);
+    assert_eq!(store.summary().await.unwrap().available, 7);
 }
 
 #[tokio::test]

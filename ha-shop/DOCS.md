@@ -70,23 +70,25 @@ there. For a same-pod deployment, configure `SHOP_HAAS_URL=http://127.0.0.1:8080
 on Shop. A standalone server can also point to a dedicated HTTPS collector and
 use `SHOP_HAAS_TOKEN_FILE`. Only one source is used at a time.
 
-When upgrading to 0.3.1, update the companion and service together. Earlier
-companions do not relay the controller timestamp. Missing reports and reports
-older than 75 seconds leave the machine listed but hide its live tool table.
-Saved placements are still available.
+Update the service and companion together and reload the panel. Missing
+reports and reports older than 75 seconds leave the machine listed but
+hide its live tool table. Saved placements are still available.
 
-In **Machines**, select the machine and a reported tool number. An empty
-slot opens the inventory picker directly. On a partial assembly select **Pair
-inventory**. Choose a cutter or a holder. Confirm **Already installed** if
-you found it in place, or **Use 1 spare** if taking a piece from stock.
-A tool number stays with a tool even as its pocket changes.
+Reviewed Ramp quantities now go straight into stock. Choose **Adjust count**
+to correct the number of usable spares. Missing quantities and unresolved
+receipts from older versions still use **Confirm count**. Filter inventory by
+machine, stock status, category, manufacturer or location.
 
-You can start from an item, including an uncounted Ramp purchase: select
-**Pair to machine**, choose a machine and optionally select a tool number
-(or table position for workholding). No live table? Leave the number blank
-unless you can read it at the machine. **Already installed** records a
-confirmed placement without inventing a slot. One piece per bin per machine
-can await a position at a time. Select **Add position** when known.
+In **Machines**, choose a machine. Search for a tool number, pocket or part,
+or filter for an incomplete assembly. T4 and pocket 4 are different: the tool
+number stays with a tool even when it changes pockets. Choose the tool number,
+then **Pair inventory** if another part is already paired.
+
+You can also start from the item: **Pair to machine**, then select the machine.
+Leave the position blank if you don't know the number. Choose **Use 1 spare**
+for a piece included in the count. For an extra piece, choose **Pair extra**
+or **Already installed** when no spares are available. One piece per bin per
+machine can await a position. **Add position** won't deduct another spare.
 
 If Haas later reports a type for an untyped cutter, or the type changes,
 the slot shows **Check pairing**. Inspect the physical tool. If it's still
@@ -94,13 +96,18 @@ the same piece, select **Check cutter** and **Confirm cutter**. Only the
 reported type changes; the piece, holder and spare counts stay in place.
 
 **Undo last change** corrects a mistaken pairing without adding a spare.
-**Remove** physically returns a usable piece to the bin. Live reports never
+**Return to stock** puts a usable piece back in its bin. Live reports never
 alter counts or write to the controller.
 
 ## Report a broken piece
 
-Open a record, select **Report broken**, then choose the spare or machine
-position and confirm. From a signed-in dashboard, call the HA action:
+Open the slot, select **Report broken**, then **Mark broken**. The holder
+stays paired. If you've already installed an identical spare, check
+**Replaced with an identical spare** before saving. From Inventory, select
+which piece only if asked. **Undo break** corrects a mistake; **Request
+reorder** flags the item without placing an order.
+
+From a signed-in dashboard, call the HA action:
 
 ```yaml
 action: ha_shop.report_broken

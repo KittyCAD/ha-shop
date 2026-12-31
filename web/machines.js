@@ -27,12 +27,19 @@ export function previewFrame(illustration) {
   return frame;
 }
 
-// The same Equipment card for individual stock and complete assemblies.
+// One App Kit ledger row for individual stock and complete assemblies.
 export function equipmentCard(nav, route, id, title, meta, preview) {
-  const card = link(nav, route, "equipment-card", id);
-  if (preview) card.append(preview);
-  else card.classList.add("without-photo");
-  const copy = element("span", "equipment-card-copy");
+  const card = link(
+    nav,
+    route,
+    "kit-ledger-row kit-record-row equipment-card",
+    id,
+  );
+  if (preview) {
+    preview.classList.add("kit-row-media");
+    card.append(preview);
+  }
+  const copy = element("span", "kit-row-copy");
   copy.append(element("span", "equipment-card-name", title));
   if (meta) copy.append(element("span", "equipment-card-meta", meta));
   card.append(copy);
@@ -51,13 +58,171 @@ function status(machine, current) {
   return current ? (machine.available ? "Online" : "Offline") : "Unavailable";
 }
 
-export function renderMachines(section, fleet, items, route, nav, canPair) {
+function toolTable(machine, slots, nav, illustrate, previous) {
+  const toolbar = element("div", "kit-filter-toolbar");
+  toolbar.id = "slot-tools";
+  toolbar.dataset.machine = machine.id;
+  const search = element("input");
+  search.type = "search";
+  search.id = "slot-search";
+  search.autocomplete = "off";
+  search.placeholder =
+    machine.table_kind === "lathe"
+      ? "T#, station, or part"
+      : "T#, pocket, or part";
+  const status = element("select");
+  status.id = "pair-state";
+  const fields = element("div", "kit-filter-search");
+  for (const [label, field] of [
+    ["Find tool", search],
+    ["Pairing", status],
+  ]) {
+    const control = element("label", "", label);
+    control.append(field);
+    fields.append(control);
+  }
+  toolbar.append(fields);
+  const result = element("p", "muted");
+  result.id = "slot-count";
+  result.role = "status";
+  const list = element("div", "kit-ledger");
+  const rows = [];
+  const sorted = slots.toSorted(
+    (a, b) => Number(!!b.report?.active) - Number(!!a.report?.active),
+  );
+  for (const slot of sorted) {
+    const parts = [slot.cutter, slot.holder].filter(Boolean);
+    const preview = previewFrame();
+    const row = equipmentCard(
+      nav,
+      "/machines/" + machine.id + "/" + slot.slot,
+      "slot-" + slot.slot,
+      slot.slot + " · " + locationText(machine, slot.report),
+      parts.map((i) => i.product.name).join(" + ") ||
+        slot.report?.tool_type ||
+        "Not paired",
+      preview,
+    );
+    row.dataset.slot = slot.slot;
+    const state =
+      parts.length === 2 ? "paired" : parts.length ? "partial" : "empty";
+    const labels = element("span", "badges kit-row-status");
+    if (slot.report?.active)
+      labels.append(createStatusBadge("Active", "success"));
+    if (slot.review)
+      labels.append(createStatusBadge("Check pairing", "warning"));
+    else if (state === "partial")
+      labels.append(
+        element(
+          "span",
+          "equipment-card-meta",
+          slot.cutter ? "No holder" : "No cutter",
+        ),
+      );
+    else if (state === "empty" && slot.report?.tool_type)
+      labels.append(element("span", "equipment-card-meta", "Not paired"));
+    if (labels.childElementCount) row.append(labels);
+    list.append(row);
+    illustrate(row, () => preview.append(assembly(slot, true)));
+    const terms = [
+      slot.report?.tool_type,
+      locationText(machine, slot.report),
+      ...parts.flatMap(({ product: p, stock: s }) => [
+        p.name,
+        p.part_number,
+        p.manufacturer,
+        s.details.serial,
+      ]),
+    ]
+      .join(" ")
+      .toLowerCase();
+    rows.push({ row, slot, state, terms });
+  }
+  // A T number names a tool, not the pocket where Haas stores it.
+  function matches({ slot, terms }, word) {
+    const number = word.match(/^(t|p|pocket|station)?(\d+)$/);
+    if (number) {
+      const [, prefix, value] = number;
+      if (!prefix || prefix === "t") return slot.slot === "T" + Number(value);
+      return !slot.report?.active && slot.report?.pocket === Number(value);
+    }
+    return (
+      terms.includes(word) ||
+      terms.replaceAll("-", "").includes(word.replaceAll("-", ""))
+    );
+  }
+  const states = [
+    ["all", "All"],
+    ["empty", "Unpaired"],
+    ["partial", "Partial"],
+    ["paired", "Paired"],
+    ["review", "Check"],
+  ];
+  const same = previous?.dataset.machine === machine.id;
+  if (same) search.value = previous.querySelector("input").value;
+  const update = (selected = status.value || "all") => {
+    const words = search.value
+      .trim()
+      .toLowerCase()
+      .replace(/\b(pocket|station|[pt])\s+(?=\d+\b)/g, "$1")
+      .split(/\s+/);
+    const match = rows.filter((r) => words.every((word) => matches(r, word)));
+    const subset = (value) =>
+      match.filter(
+        (r) =>
+          value === "all" ||
+          (value === "review" ? r.slot.review : r.state === value),
+      );
+    status.replaceChildren(
+      ...states.map(
+        ([id, label]) => new Option(label + " (" + subset(id).length + ")", id),
+      ),
+    );
+    status.value = selected;
+    const visible = new Set(subset(selected));
+    for (const r of rows) r.row.hidden = !visible.has(r);
+    const count = visible.size;
+    result.textContent = count
+      ? (count === rows.length ? "" : count + " of ") +
+        rows.length +
+        (rows.length === 1 ? " position" : " positions")
+      : "No matching positions.";
+    if (!count) {
+      const clear = element("button", "quiet", "Show all");
+      clear.type = "button";
+      clear.onclick = () => {
+        search.value = "";
+        update("all");
+        search.focus();
+      };
+      result.append(" ", clear);
+    }
+  };
+  search.oninput = status.onchange = () => update();
+  update(same ? previous.querySelector("select").value : "all");
+  return [toolbar, result, list];
+}
+
+export function renderMachines(
+  section,
+  fleet,
+  items,
+  route,
+  nav,
+  canPair,
+  illustrate,
+) {
   const [, , id] = route.split("/");
   const current = fleet.status === "current";
   const root = section.getRootNode();
   const focused = section.contains(root.activeElement)
     ? root.activeElement?.id
     : null;
+  const previous = section.querySelector("#slot-tools");
+  const caret =
+    focused === "slot-search"
+      ? [root.activeElement.selectionStart, root.activeElement.selectionEnd]
+      : null;
   section.replaceChildren();
   if (!fleet.machines.length) {
     section.append(
@@ -217,39 +382,13 @@ export function renderMachines(section, fleet, items, route, nav, canPair) {
       );
     }
     if (slots.length) {
-      const gallery = element("div", "kit-gallery equipment-grid");
-      const sorted = slots.toSorted(
-        (a, b) => Number(!!b.report?.active) - Number(!!a.report?.active),
-      );
-      for (const slot of sorted) {
-        const detail = "/machines/" + machine.id + "/" + slot.slot;
-        const parts = [
-          slot.cutter?.product.name,
-          slot.holder?.product.name,
-        ].filter(Boolean);
-        const name = slot.slot + " · " + locationText(machine, slot.report);
-        const card = equipmentCard(
-          nav,
-          detail,
-          "slot-" + slot.slot,
-          name,
-          parts.join(" + ") || slot.report?.tool_type || "Not paired",
-          previewFrame(assembly(slot, true)),
-        );
-        card.dataset.slot = slot.slot;
-        if (slot.report?.active)
-          card.append(createStatusBadge("Active", "success"));
-        if (slot.review)
-          card.append(createStatusBadge("Check pairing", "warning"));
-        gallery.append(card);
-      }
       section.append(
         element(
           "h2",
           "kit-group-heading",
           machine.table_kind === "lathe" ? "Turret" : "Tool table",
         ),
-        gallery,
+        ...toolTable(machine, slots, nav, illustrate, previous),
       );
     }
     if (fixture.length) {
@@ -267,5 +406,9 @@ export function renderMachines(section, fleet, items, route, nav, canPair) {
       section.append(element("h2", "kit-group-heading", "Workholding"), list);
     }
   }
-  if (focused) root.getElementById(focused)?.focus({ preventScroll: true });
+  if (focused) {
+    const field = root.getElementById(focused);
+    field?.focus({ preventScroll: true });
+    if (caret) field?.setSelectionRange(...caret);
+  }
 }

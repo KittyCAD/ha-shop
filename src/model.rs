@@ -136,7 +136,7 @@ pub struct Location {
     pub slot: Option<String>,
 }
 impl Location {
-    fn numbered(&self) -> Result<Option<Mount>, Error> {
+    pub(crate) fn numbered(&self) -> Result<Option<Mount>, Error> {
         identifier(&self.machine_id)?;
         self.slot
             .as_ref()
@@ -198,11 +198,15 @@ pub enum Action {
     Break {
         mount: Option<Location>,
     },
+    /// An identical spare has taken the broken piece's place. One atomic change.
+    ReplaceBroken {
+        mount: Location,
+    },
     Repair,
     Discard,
-    /// Move one counted spare to this position.
+    /// Move one available piece to a machine, optionally naming its position.
     Install {
-        mount: Mount,
+        mount: Location,
     },
     /// Record one piece already on a machine. Does not change bin counts.
     AlreadyInstalled {
@@ -575,6 +579,20 @@ impl Item {
                 add(&mut self.stock.broken, 1)?;
                 "broken"
             }
+            Action::ReplaceBroken { mount } => {
+                let present = match mount.numbered()? {
+                    Some(pos) => self.mounts.iter().any(|p| p.position == pos),
+                    None => self.unslotted.contains(&mount.machine_id),
+                };
+                if !present {
+                    return Err(Conflict("item is not mounted there"));
+                }
+                // The same SKU stays in this position. Keep its pairing, including
+                // any need to check the last observed type, and its holder intact.
+                take(&mut s.available)?;
+                add(&mut s.broken, 1)?;
+                "replaced_broken"
+            }
             Action::Repair => {
                 take(&mut s.broken)?;
                 add(&mut s.available, 1)?;
@@ -584,23 +602,24 @@ impl Item {
                 take(&mut s.broken)?;
                 "discarded"
             }
-            Action::Install { mount } => {
-                self.product.kind.role()?;
-                take(&mut s.available)?;
-                self.pair(mount.normalized()?);
-                "installed"
-            }
-            Action::AlreadyInstalled { mount } => {
+            Action::Install { mount } | Action::AlreadyInstalled { mount } => {
                 self.product.kind.role()?;
                 if self.unslotted.contains(&mount.machine_id) {
                     return Err(Conflict("assign the pending placement first"));
                 }
-                if let Some(position) = mount.numbered()? {
+                let position = mount.numbered()?;
+                let outcome = if matches!(action, Action::Install { .. }) {
+                    take(&mut s.available)?;
+                    "installed"
+                } else {
+                    "already_installed"
+                };
+                if let Some(position) = position {
                     self.pair(position);
                 } else {
                     self.unslotted.insert(mount.machine_id.clone());
                 }
-                "already_installed"
+                outcome
             }
             Action::AssignSlot { mount } => {
                 if !self.unslotted.remove(&mount.machine_id) {
