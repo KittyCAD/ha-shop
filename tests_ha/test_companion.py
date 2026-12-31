@@ -41,7 +41,12 @@ TOKEN = "test-bridge-credential-not-an-actual-secret"
 PREFIX = "/api/ha_shop/v1"
 DRILL = {
     "id": "bit",
-    "product": {"id": "bit", "name": "Sample drill", "kind": "drill"},
+    "product": {
+        "id": "bit",
+        "name": "Sample drill",
+        "kind": "drill",
+        "part_number": "DR-4",
+    },
     "quantity": 2,
 }
 
@@ -581,3 +586,97 @@ async def test_old_haas_observation_does_not_become_live_on_refresh(
         assert report["available"] is fresh
         assert report["table_complete"] is fresh
         assert (report["tools"] is not None) is fresh
+
+
+async def test_catalog_streaming_uses_real_roles_and_separate_revision(
+    hass: HomeAssistant,
+    entry: ShopEntry,
+    hass_client: ClientSessionGenerator,
+    local_auth: AuthProvider,
+) -> None:
+    user, token = await identity(hass, GROUP_ID_USER)
+    _, read_token = await identity(hass, GROUP_ID_READ_ONLY)
+    operator = await hass_client(token)
+    reader = await hass_client(read_token)
+    anon = await hass_client(None)
+    created = await operator.post(
+        f"{PREFIX}/inventory", json=DRILL, headers={"Idempotency-Key": "init"}
+    )
+    assert created.status == 200
+    product = (await created.json())["product"]
+    route = f"{PREFIX}/products/bit/catalog"
+    fresh = await reader.get(route)
+    assert fresh.headers["ETag"] == '"0"'
+    assert (await fresh.json())["entry"] is None
+    payload = b"ISO-10303-21;\n" + b" " * (2 * 1024 * 1024) + b"END-ISO-10303-21;"
+    digest = hashlib.sha256(payload).hexdigest()
+    path = f"{PREFIX}/assets/{digest}"
+    headers = {"Idempotency-Key": digest, "Content-Type": "application/octet-stream"}
+    assert (await anon.get(path)).status == 401
+    assert (await reader.put(path, data=b"file", headers=headers)).status == 403
+    assert (await operator.put(path, data=b"file")).status == 400
+    assert (await operator.put(path, data=b"file", headers=headers)).status == 400
+    assert (await operator.get(path + "?url=elsewhere")).status == 400
+    assert (await operator.get(path + "a")).status == 404
+    result = await operator.put(path, data=payload, headers=headers)
+    assert result.status == 200, await result.text()
+    descriptor = await result.json()
+    assert descriptor == {"format": "step", "sha256": digest, "bytes": len(payload)}
+    assert (await reader.get(path)).status == 404
+    body = {
+        "product": {
+            k: product[k] for k in ("id", "name", "kind", "manufacturer", "part_number")
+        },
+        "sources": [
+            {
+                "authority": "manufacturer",
+                "title": "Example tool",
+                "part_number": "DR-4",
+                "url": "https://example.org/drill",
+                "retrieved_at": "2026-03-03T00:00:00Z",
+            }
+        ],
+        "profile": {
+            "measurements": [
+                {"dimension": "cutting_diameter_mm", "value": 4.25, "source": 0}
+            ]
+        },
+        "files": [
+            {
+                "label": "Model",
+                "name": "tool.step",
+                "scope": "part",
+                "source": 0,
+                "file": descriptor,
+            }
+        ],
+    }
+    publish = {
+        "Idempotency-Key": "version",
+        "If-Match": '"0"',
+        "X-Shop-Actor": "ha:forged",
+    }
+    assert (await reader.put(route, json=body, headers=publish)).status == 403
+    for _ in range(2):
+        saved = await operator.put(route, json=body, headers=publish)
+        assert saved.status == 200, await saved.text()
+        assert (await saved.json())["revision"] == 1
+    read = await reader.get(route)
+    assert read.headers["ETag"] == '"1"'
+    assert (await read.json())["entry"]["actor"] == "ha:" + hashlib.sha256(
+        user.id.encode()
+    ).hexdigest()
+    assert (await reader.get(f"{PREFIX}/inventory/bit")).headers["ETag"] == '"1"'
+    fit = await reader.get(f"{PREFIX}/catalog/fit?drill_mm=4.25")
+    assert (await fit.json())["candidates"][0]["available"] == 2
+    assert (
+        await reader.get(f"{PREFIX}/catalog/fit?drill_mm=4&drill_mm=5")
+    ).status == 400
+    history = await reader.get(f"{PREFIX}/catalog/changes?after=0")
+    assert len((await history.json())["entries"]) == 1
+    response = await reader.get(path)
+    assert response.content_length == len(payload)
+    assert response.headers["Cache-Control"] == "no-store"
+    assert response.headers["Content-Disposition"].startswith("attachment;")
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert await response.read() == payload

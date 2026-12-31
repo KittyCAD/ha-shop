@@ -8,8 +8,8 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.http import HomeAssistantView
 
 from ._app_kit.transport import ResponseTooLarge, read_bounded
-from .client import ShopError
-from .const import DOMAIN, ID_PATTERN, MAX_REQUEST_BYTES
+from .client import ShopClient, ShopError
+from .const import DOMAIN, ID_PATTERN, MAX_ASSET_BYTES, MAX_REQUEST_BYTES
 from .coordinator import loaded
 
 _ID = ID_PATTERN
@@ -27,11 +27,70 @@ _ROUTES = (
     (re.compile("inventory"), {"GET", "POST"}, _FILTER),
     (re.compile(rf"(?:inventory|products)/{_ID}"), {"GET"}, set()),
     (re.compile(rf"inventory/{_ID}/product"), {"PUT"}, set()),
+    (re.compile(rf"products/{_ID}/catalog"), {"GET", "PUT"}, set()),
+    (re.compile("catalog/changes"), {"GET"}, _PAGE),
+    (
+        re.compile("catalog/fit"),
+        {"GET"},
+        {"stock_mm", "drill_mm", "depth_mm", "with_product", "machine_id"},
+    ),
+    (re.compile(r"assets/[a-f0-9]{64}"), {"GET", "PUT"}, set()),
     (re.compile(rf"machines/{_ID}/tools"), {"GET"}, set()),
     (re.compile(rf"inventory/{_ID}/events"), {"GET", "POST"}, _PAGE),
     (re.compile("changes"), {"GET"}, _PAGE),
     (re.compile("imports(?:/(?:preview|check))?"), {"POST"}, set()),
 )
+
+
+async def _asset(
+    client: ShopClient, request: web.Request, digest: str, principal: str
+) -> web.StreamResponse:
+    write = request.method == "PUT"
+    size = request.content_length or 0
+    if write:
+        if request.content_type != "application/octet-stream":
+            raise web.HTTPUnsupportedMediaType
+        if (
+            request.headers.get("Content-Encoding")
+            or request.headers.get("Idempotency-Key") != digest
+            or not size
+        ):
+            raise web.HTTPBadRequest
+        if size > MAX_ASSET_BYTES:
+            raise web.HTTPRequestEntityTooLarge(
+                max_size=MAX_ASSET_BYTES, actual_size=size
+            )
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
+    result = None
+    try:
+        async with client.asset(
+            digest,
+            principal,
+            data=request.content.iter_chunked(65536) if write else None,
+            size=size,
+        ) as upstream:
+            if write or upstream.status != 200:
+                return web.Response(
+                    body=await read_bounded(upstream.content, 16384),
+                    status=upstream.status,
+                    content_type="application/json",
+                    headers=headers,
+                )
+            headers["Content-Disposition"] = f'attachment; filename="{digest}"'
+            headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+            result = web.StreamResponse(headers=headers)
+            result.content_type = "application/octet-stream"
+            result.content_length = upstream.content_length
+            await result.prepare(request)
+            async for chunk in upstream.content.iter_chunked(65536):
+                await result.write(chunk)
+            await result.write_eof()
+            return result
+    except ShopError, ResponseTooLarge:
+        if result is not None and result.prepared:
+            result.force_close()
+            raise ConnectionResetError("Incomplete Shop download") from None
+        raise web.HTTPBadGateway(reason="Unable to reach Shop") from None
 
 
 class ShopView(HomeAssistantView):
@@ -44,7 +103,7 @@ class ShopView(HomeAssistantView):
     def __init__(self, hass: HomeAssistant) -> None:
         self._hass = hass
 
-    async def _request(self, request: web.Request, path: str) -> web.Response:
+    async def _request(self, request: web.Request, path: str) -> web.StreamResponse:
         route = next((r for r in _ROUTES if r[0].fullmatch(path)), None)
         if route is None:
             raise web.HTTPNotFound
@@ -66,10 +125,12 @@ class ShopView(HomeAssistantView):
         user = request["hass_user"]
         if not coordinator.permitted(user, write=write):
             raise web.HTTPForbidden
-        if write and request.content_type != "application/json":
-            raise web.HTTPUnsupportedMediaType
         if not write and request.can_read_body:
             raise web.HTTPBadRequest
+        if path.startswith("assets/"):
+            return await _asset(coordinator.client, request, path[7:], user.id)
+        if write and request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType
         if (request.content_length or 0) > MAX_REQUEST_BYTES:
             raise web.HTTPRequestEntityTooLarge(
                 max_size=MAX_REQUEST_BYTES, actual_size=request.content_length or 0
@@ -113,6 +174,7 @@ class ShopView(HomeAssistantView):
             write
             and result.status == 200
             and path not in {"imports/preview", "imports/check"}
+            and not path.endswith("/catalog")
         ):
             self._hass.async_create_task(coordinator.async_request_refresh())
         return web.Response(

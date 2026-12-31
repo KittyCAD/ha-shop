@@ -4,10 +4,12 @@ import asyncio
 import hashlib
 import json
 import re
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Literal
 
-from aiohttp import ClientError, ClientSession
+from aiohttp import ClientError, ClientResponse, ClientSession
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -16,9 +18,11 @@ from ._app_kit.origin import normalize_backend_url
 from ._app_kit.transport import read_bounded
 from ._app_kit.versions import ReleaseVersion
 from .const import (
+    ASSET_TIMEOUT_SECONDS,
     CONF_BACKEND_URL,
     CONF_SIDECAR,
     CONF_TOKEN,
+    MAX_ASSET_BYTES,
     MAX_RESPONSE_BYTES,
     MAX_SUMMARY_BYTES,
     REQUEST_TIMEOUT_SECONDS,
@@ -85,6 +89,65 @@ class ShopClient:
             raise AuthError
         self._token = token
 
+    def _headers(self, principal: str | None, *, write: bool) -> dict[str, str]:
+        headers = {"Authorization": f"Bearer {self._token}"}
+        if write:
+            if not principal:
+                raise AuthError
+            actor = hashlib.sha256(principal.encode()).hexdigest()
+            headers["X-Shop-Actor"] = f"ha:{actor}"
+        return headers
+
+    @asynccontextmanager
+    async def asset(
+        self,
+        digest: str,
+        principal: str,
+        *,
+        data: AsyncIterator[bytes] | None = None,
+        size: int = 0,
+    ) -> AsyncGenerator[ClientResponse]:
+        """Keep large files streaming in both directions, outside JSON limits."""
+        if not re.fullmatch("[a-f0-9]{64}", digest):
+            raise ShopError
+        headers = self._headers(principal, write=data is not None)
+        if data is not None:
+            if not 0 < size <= MAX_ASSET_BYTES:
+                raise ShopError
+            headers["Content-Type"] = "application/octet-stream"
+            headers["Idempotency-Key"] = digest
+            headers["Content-Length"] = str(size)
+        try:
+            async with (
+                asyncio.timeout(ASSET_TIMEOUT_SECONDS),
+                self._session.request(
+                    "PUT" if data is not None else "GET",
+                    f"{self._origin}/v1/assets/{digest}",
+                    headers=headers,
+                    data=data,
+                    allow_redirects=False,
+                    auto_decompress=False,
+                ) as response,
+            ):
+                if response.status in (401, 403):
+                    raise AuthError
+                if response.headers.get("Content-Encoding"):
+                    raise ShopError
+                if data is None and response.status == 200:
+                    if (
+                        response.content_type != "application/octet-stream"
+                        or not 0 < (response.content_length or 0) <= MAX_ASSET_BYTES
+                    ):
+                        raise ShopError
+                elif (
+                    response.status not in {200, 400, 404, 409, 413}
+                    or response.content_type != "application/json"
+                ):
+                    raise ShopError
+                yield response
+        except ClientError, TimeoutError, ValueError:
+            raise ShopError from None
+
     async def request(
         self,
         method: Literal["GET", "POST", "PUT"],
@@ -99,12 +162,8 @@ class ShopClient:
     ) -> Reply:
         if not path.startswith("/v1/"):
             raise ShopError
-        headers = {"Authorization": f"Bearer {self._token}"}
+        headers = self._headers(principal, write=method != "GET")
         if method != "GET":
-            if not principal:
-                raise AuthError
-            actor = hashlib.sha256(principal.encode()).hexdigest()
-            headers["X-Shop-Actor"] = f"ha:{actor}"
             headers["Content-Type"] = "application/json"
             if key is not None:
                 headers["Idempotency-Key"] = key
@@ -132,7 +191,11 @@ class ShopClient:
                     raise ShopError
                 data = await read_bounded(response.content, limit)
                 etag = response.headers.get("ETag")
-                if etag and not re.fullmatch(r'"[1-9][0-9]*"', etag):
+                if (
+                    etag
+                    and not re.fullmatch(r'"[1-9][0-9]*"', etag)
+                    and not (path.endswith("/catalog") and etag == '"0"')
+                ):
                     raise ShopError
                 return Reply(response.status, data, etag)
         except ClientError, TimeoutError, ValueError:

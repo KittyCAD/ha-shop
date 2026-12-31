@@ -678,8 +678,8 @@ async fn query_plans_on_representative_inventory() {
         BEGIN;
         WITH RECURSIVE series(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM series WHERE n<2000)
           INSERT INTO products SELECT 'p'||n,'part'||n,json_object('name','Tool '||n) FROM series;
-        INSERT INTO inventory SELECT 'a'||id,id,1,json_object('available',4) FROM products;
-        INSERT INTO inventory SELECT 'b'||id,id,1,json_object('available',2) FROM products;
+        INSERT INTO inventory SELECT 'a'||id,id,1,json_object('available',4,'retired',0,'needs_count',1) FROM products;
+        INSERT INTO inventory SELECT 'b'||id,id,1,json_object('available',2,'retired',0,'needs_count',0) FROM products;
         INSERT INTO mounts SELECT 'ap'||(1+rowid%10),'T'||rowid,'cutter', 'bp'||rowid,'drill' FROM products WHERE rowid<=300;
         INSERT INTO unslotted SELECT 'ap'||(1+rowid%10),'ap'||rowid FROM products WHERE rowid<=100;
         WITH RECURSIVE history(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<10)
@@ -688,8 +688,20 @@ async fn query_plans_on_representative_inventory() {
         INSERT INTO ramp_sources SELECT source_key,source_key,'doc'||(rowid/5),rowid%5,
           'charge'||(rowid/10),'entry'||(rowid%5),'scan'||rowid FROM ramp_lines;
         INSERT INTO operations SELECT 'operator',id,'v',state FROM inventory;
+        WITH RECURSIVE versions(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM versions WHERE n<5)
+          INSERT INTO catalog_revisions(product_id,revision,actor,sheet)
+          SELECT p.id,n,'test',json_object('product',json(p.spec),'profile',json('{}')) FROM products p, versions;
+        INSERT INTO catalog_blobs SELECT printf('%064x',rowid),1024,'pdf' FROM products;
         COMMIT;
         ANALYZE;").execute(&mut *db).await.unwrap();
+    let rows = sqlx::query(catalog::PROFILES)
+        .fetch_all(&mut *db)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2000);
+    assert!(rows.iter().all(|row| row.get::<i64, _>("available") == 6
+        && row.get::<bool, _>("needs_count")
+        && row.get::<i64, _>("revision") == 5));
     for (name, sql, expected) in [
         ("item", SINGLE, "SEARCH i "),
         ("snapshot", ALL, "SCAN i "),
@@ -737,6 +749,21 @@ async fn query_plans_on_representative_inventory() {
         ("install", MOUNT, ""),
         ("append", APPEND, ""),
         ("remember", REMEMBER_LINE, ""),
+        (
+            "current catalog",
+            catalog::CURRENT,
+            "sqlite_autoindex_catalog_revisions",
+        ),
+        ("catalog feed", catalog::HISTORY, "INTEGER PRIMARY KEY"),
+        (
+            "catalog fit",
+            catalog::PROFILES,
+            "sqlite_autoindex_catalog_revisions",
+        ),
+        ("catalog file", catalog::BLOB, "PRIMARY KEY"),
+        ("catalog startup", catalog::PUBLISHED, "SCAN catalog_blobs"),
+        ("publish catalog", catalog::PUBLISH, ""),
+        ("store file", catalog::REMEMBER, ""),
     ] {
         let mut statement = QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ");
         statement.push(sql);
@@ -751,6 +778,14 @@ async fn query_plans_on_representative_inventory() {
             .join(" | ");
         println!("{name}: {plan}");
         assert!(plan.contains(expected), "{name}: {plan}");
+        if sql == catalog::PROFILES {
+            assert!(
+                plan.contains("product_stock")
+                    && !plan.contains("TEMP B-TREE")
+                    && !plan.contains("SCAN catalog_revisions"),
+                "{plan}"
+            );
+        }
         if sql == provenance::SAME_PURCHASE {
             assert!(plan.contains("ramp_receipt_identity"), "{plan}");
             assert!(
@@ -1187,3 +1222,4 @@ async fn a_new_live_type_must_be_checked_against_an_offline_pairing() {
             .contains("T7")
     );
 }
+mod catalog_cases;

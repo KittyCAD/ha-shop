@@ -21,6 +21,8 @@ use std::{
 };
 use uuid::Uuid;
 
+#[path = "cli/catalog.rs"]
+mod catalog;
 #[path = "cli/intake.rs"]
 mod intake;
 
@@ -119,6 +121,11 @@ enum Command {
     Get(ItemId),
     /// Read a shared product definition.
     Product(ItemId),
+    /// Product specifications, CAD, drawings and nominal fit checks.
+    Catalog {
+        #[command(subcommand)]
+        action: catalog::Command,
+    },
     /// List read-only enrollments and availability from Haas Stats.
     Machines,
     /// Inspect reported slots alongside their paired inventory.
@@ -604,6 +611,7 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
                 matches!(
                     s.as_str(),
                     "invalid_input"
+                        | "asset_limit"
                         | "conflict"
                         | "not_found"
                         | "revision_conflict"
@@ -621,6 +629,12 @@ async fn send<T: DeserializeOwned>(request: RequestBuilder) -> Result<T> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::Catalog {
+        action: catalog::Command::Inspect { file },
+    } = &cli.command
+    {
+        return catalog::inspect(file).await;
+    }
     if let Command::Ramp {
         action: Ramp::Scan(options),
     } = &cli.command
@@ -630,6 +644,7 @@ async fn main() -> Result<()> {
     }
     let api = Api::new(&cli)?;
     match cli.command {
+        Command::Catalog { action } => catalog::run(&api, action, cli.json).await,
         Command::System => output(&send::<System>(api.get("/system")).await?),
         Command::Summary => output(&send::<Summary>(api.get("/summary")).await?),
         Command::List {

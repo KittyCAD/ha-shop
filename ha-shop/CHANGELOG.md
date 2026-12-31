@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0
+
+- Open **Specifications & files** for cited data, matching equipment
+  and downloadable local copies of drawings, manuals and CAD models.
+- Screen stock width and drill diameter from Filters. The API and CLI also
+  screen interfaces, supported machine models and documented drilling depth.
+- Publish versioned sheets and files independently of inventory and Fusion.
+  Back up the data directory before updating the server and companion together.
+
 ## 0.4.0
 
 - Apply reviewed Ramp quantities directly to stock. Correct counts on the

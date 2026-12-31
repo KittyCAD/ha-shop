@@ -10,6 +10,10 @@ pub enum Error {
     Revision,
     #[error("a current If-Match revision is required")]
     Precondition,
+    #[error("file or local catalog storage limit exceeded")]
+    Capacity,
+    #[error("local file storage unavailable")]
+    Storage(#[from] std::io::Error),
     #[error("database operation failed")]
     Database(#[from] sqlx::Error),
     #[error("invalid stored data")]
@@ -27,6 +31,7 @@ impl From<Error> for dropshot::HttpError {
             Error::NotFound => (Status::NOT_FOUND, "not_found"),
             Error::Revision => (Status::PRECONDITION_FAILED, "revision_conflict"),
             Error::Precondition => (Status::PRECONDITION_REQUIRED, "revision_required"),
+            Error::Capacity => (Status::PAYLOAD_TOO_LARGE, "asset_limit"),
             _ => return Self::for_internal_error(error.to_string()),
         };
         Self::for_client_error(Some(code.into()), status, error.to_string())

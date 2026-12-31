@@ -15,6 +15,10 @@ credentials in Home Assistant.
   Filter by machine, availability, category, manufacturer, location or status.
   Remove a filter by tapping its label. Add a bin of interchangeable
   pieces or an individual serialized asset.
+- **Filters → Find a fit** screens vises by stock width or drills by nominal
+  diameter. **Installed on** is a placement, not a compatibility claim.
+  Open **Specifications & files** for [catalog](docs/catalog.md) data, sources,
+  local models and drawings, or **Matching equipment** for mating interfaces.
 - **Machines** comes from [Haas Stats](https://github.com/KittyCAD/haas-stats).
   Select the machine and its reported tool number, then choose the part.
   For a partially paired assembly, tap **Pair inventory** to add the missing
@@ -55,6 +59,8 @@ export SHOP_TRANSPORT=home-assistant
 ha-shop list
 ha-shop list --kind drill --available
 ha-shop list --manufacturer 'LANG Technik'
+ha-shop catalog fit --stock-mm 50
+ha-shop catalog fit --drill-mm 6 --depth-mm 12 --json
 ha-shop machines
 # Example: Haas Stats reports tool 4 on mill-1.
 ha-shop add --id bit-6 --name '6 mm stub drill' --kind drill --quantity 4 --location 'A2'

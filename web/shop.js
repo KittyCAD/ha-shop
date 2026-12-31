@@ -21,6 +21,7 @@ import {
   slotsFor,
 } from "./assembly.js";
 import { indexParts, searchCatalog } from "./search.js";
+import { mountCatalog, sameProduct, fitReason } from "./catalog.js";
 import {
   displayFleet,
   equipmentCard,
@@ -310,6 +311,9 @@ class ShopPanel extends HTMLElement {
   #returnTo = "/";
   #fleet = { status: "not_connected", machines: [] };
   #standalone;
+  #fit;
+  #catalog;
+  #checkCatalog;
 
   set hass(hass) {
     const previous = this.#userId;
@@ -366,14 +370,18 @@ class ShopPanel extends HTMLElement {
               <div class="kit-filter-fields">
                 <label>Category<select id="kind"><option value="">All</option></select></label>
                 <label>Status<select id="condition"></select></label>
-                <label>Machine<select id="machine-filter"><option value="">All</option></select></label>
+                <label>Installed on<select id="machine-filter"><option value="">All</option></select></label>
                 <label>Manufacturer<select id="maker"><option value="">All</option></select></label>
                 <label>Location<select id="location"><option value="">All</option></select></label>
+                <label>Find a fit<select id="fit"><option value="">All</option><option value="stock_mm">Vise</option><option value="drill_mm">Drill</option></select></label>
+                <label hidden><span id="fit-label"></span><input id="fit-size" type="number" min="0" max="1000000" step="any" inputmode="decimal" enterkeyhint="done" placeholder="mm"></label>
+                <button id="fit-results" type="button" hidden>Results</button>
               </div>
             </details>
             <button id="clear" class="quiet" type="button" hidden>Clear filters</button>
           </div>
           <p class="muted" id="result-count" role="status"></p>
+          <p class="muted" id="fit-status" role="status" hidden></p>
           <div id="rows" class="kit-ledger"></div>
           <section class="empty" id="empty" hidden></section>
         </section>
@@ -449,6 +457,26 @@ class ShopPanel extends HTMLElement {
     ])
       this.#get(id).onchange = () => this.#render();
     this.#get("search").oninput = () => this.#render();
+    this.#get("fit").onchange = () => {
+      this.#get("fit-size").value = "";
+      this.#runFit();
+      if (this.#fit) this.#get("fit-size").focus();
+    };
+    this.#get("fit-size").oninput = () => this.#runFit();
+    const done = this.#get("fit-results");
+    done.onclick = () => {
+      const filters = this.#get("equipment-filters");
+      filters.open = false;
+      const summary = filters.querySelector("summary");
+      summary.focus({ preventScroll: true });
+      summary.scrollIntoView({ block: "nearest" });
+    };
+    this.#get("fit-size").onkeydown = (event) => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        done.click();
+      }
+    };
     this.#toolbar = createFilterToolbar(this.#get("equipment-filters"), {
       clear: this.#get("clear"),
       onClear: () => {
@@ -459,7 +487,8 @@ class ShopPanel extends HTMLElement {
       },
       onRemove: (id) => {
         this.#get(id).selectedIndex = 0;
-        this.#render();
+        if (id === "fit") this.#runFit();
+        else this.#render();
         // The document's active element is the shadow host, not the chip.
         const toolbar = this.#get("equipment-tools");
         (
@@ -529,8 +558,9 @@ class ShopPanel extends HTMLElement {
     if (this.#standalone) this.#get("login").hidden = false;
     else if (this.#userId) this.#refresh(true);
     this.#timer = setInterval(() => {
-      if (this.#auth && !dialog.open && !document.hidden && !this.#busy)
-        this.#refresh(false);
+      if (!this.#auth || document.hidden || this.#busy) return;
+      if (dialog.open) this.#checkCatalog?.();
+      else this.#refresh(false);
     }, 15000);
   }
 
@@ -542,6 +572,10 @@ class ShopPanel extends HTMLElement {
 
   #clearSession() {
     this.#generation++;
+    this.#catalog?.abort();
+    this.#checkCatalog = undefined;
+    this.#fit?.controller.abort();
+    this.#fit = undefined;
     this.#token = null;
     this.#auth = false;
     this.#busy = false;
@@ -606,7 +640,10 @@ class ShopPanel extends HTMLElement {
       headers: { ...options.headers },
       redirect: "error",
       cache: "no-store",
-      signal: AbortSignal.timeout(28000),
+      signal: AbortSignal.any([
+        AbortSignal.timeout(options.file ? 150000 : 28000),
+        ...(options.signal ? [options.signal] : []),
+      ]),
     };
     if (options.body) {
       init.headers["Content-Type"] = "application/json";
@@ -640,6 +677,14 @@ class ShopPanel extends HTMLElement {
       if (generation === this.#generation && [401, 403].includes(error.status))
         await this.#accessDenied(error, init.method !== "GET");
       throw error;
+    }
+    if (options.file) {
+      if (
+        Number(response.headers.get("Content-Length")) !== options.file.bytes ||
+        options.file.bytes > 64 * 1024 * 1024
+      )
+        throw new Error("Unexpected file size.");
+      return response.arrayBuffer();
     }
     return response.json();
   }
@@ -724,6 +769,9 @@ class ShopPanel extends HTMLElement {
         this.#updateCatalog(snapshot.items);
         this.#refreshRoute(previous, { force: first || accessChanged, items });
       }
+      // A catalog publication has its own revision, not an inventory event.
+      if (this.#fit && !this.#fit.loading) this.#runFit(true);
+      this.#checkCatalog?.();
       if (announce && !first)
         setNotice(this.#get("notice"), "Inventory refreshed.");
       else if (first) setNotice(this.#get("notice"), "");
@@ -758,7 +806,79 @@ class ShopPanel extends HTMLElement {
       this.#get(id).value = "";
     this.#get("condition").value = "all";
     if (clearSearch) this.#get("search").value = "";
+    this.#get("fit").value = "";
+    this.#runFit();
+  }
+
+  #runFit(refresh = false) {
+    const previous = refresh ? this.#fit : null;
+    this.#fit?.controller.abort();
+    this.#fit = undefined;
+    const field = this.#get("fit").value;
+    const input = this.#get("fit-size");
+    const status = this.#get("fit-status");
+    const done = this.#get("fit-results");
+    done.hidden = input.parentElement.hidden = status.hidden = !field;
+    status.textContent = "";
+    if (!field) {
+      input.value = "";
+      return this.#render();
+    }
+    const vise = field === "stock_mm";
+    this.#get("fit-label").textContent = vise
+      ? "Stock width (mm)"
+      : "Diameter (mm)";
+    const size = input.valueAsNumber;
+    const valid = size > 0 && input.validity.valid;
+    done.disabled = !valid;
+    const fit = {
+      controller: new AbortController(),
+      label: valid
+        ? (vise ? "Stock " : "Drill Ø") + size + " mm"
+        : vise
+          ? "Vise for stock"
+          : "Drill by diameter",
+      matches: previous?.matches ?? new Map(),
+      pending: !previous || previous.pending,
+      loading: valid,
+    };
+    this.#fit = fit;
     this.#render();
+    if (!valid) {
+      status.textContent = "Enter a positive size in millimeters.";
+      return;
+    }
+    status.textContent = "Checking specifications…";
+    const timer = setTimeout(async () => {
+      try {
+        const result = await this.#request(
+          "catalog/fit?" + field + "=" + encodeURIComponent(size),
+          { signal: fit.controller.signal },
+        );
+        if (this.#fit !== fit) return;
+        fit.matches = new Map(result.candidates.map((c) => [c.product.id, c]));
+        fit.pending = false;
+        status.textContent =
+          "Nominal matches only. Verify the setup before use." +
+          (result.unchecked
+            ? " " + result.unchecked + " without size data."
+            : "");
+        this.#render();
+      } catch {
+        if (this.#fit === fit) {
+          fit.pending = true;
+          fit.matches.clear();
+          this.#render();
+          status.textContent =
+            "Could not check specifications. Refresh to retry.";
+        }
+      } finally {
+        fit.loading = false;
+      }
+    }, 220);
+    fit.controller.signal.addEventListener("abort", () => clearTimeout(timer), {
+      once: true,
+    });
   }
 
   #updateCatalog(items) {
@@ -832,6 +952,11 @@ class ShopPanel extends HTMLElement {
       positions(item).filter((m) => !machine || m.machine_id === machine);
     const filtered = this.#items.filter(
       (i) =>
+        (!this.#fit ||
+          sameProduct(
+            this.#fit.matches.get(i.product.id)?.product,
+            i.product,
+          )) &&
         (!kind || i.product.kind === kind) &&
         (!maker || i.product.manufacturer === maker) &&
         (!location || i.stock.details.location === location) &&
@@ -878,13 +1003,21 @@ class ShopPanel extends HTMLElement {
         { id: "condition", label: status === "all" ? "" : selected[1] },
         {
           id: "machine-filter",
-          label: this.#fleet.machines.find((m) => m.id === machine)?.name,
+          label:
+            machine &&
+            "Installed on " +
+              this.#fleet.machines.find((m) => m.id === machine)?.name,
         },
         { id: "maker", label: maker },
         { id: "location", label: location },
+        { id: "fit", label: this.#fit?.label },
       ].filter((f) => f.label),
     );
     const items = subset(status).filter(selected[3]);
+    if (this.#fit)
+      this.#get("fit-results").textContent = this.#fit.pending
+        ? "Results"
+        : "Results (" + items.length + ")";
     const total = this.#items.filter((i) =>
       status === "retired" ? i.stock.retired : !i.stock.retired,
     ).length;
@@ -913,7 +1046,11 @@ class ShopPanel extends HTMLElement {
         preventScroll: true,
       });
     const empty = this.#get("empty");
-    empty.hidden = items.length > 0;
+    empty.hidden = items.length > 0 || Boolean(this.#fit?.pending);
+    if (this.#fit?.pending) {
+      this.#get("result-count").textContent = "";
+      return;
+    }
     if (!items.length) {
       const added = this.#items.length > 0;
       empty.replaceChildren(
@@ -949,6 +1086,7 @@ class ShopPanel extends HTMLElement {
 
   #row(item, mounted) {
     const { stock: s, product: p } = item;
+    const reason = fitReason(this.#fit?.matches.get(p.id));
     const placement = mounted.length
       ? join(
           place(mounted[0], this.#fleet.machines),
@@ -958,6 +1096,7 @@ class ShopPanel extends HTMLElement {
     const cached = this.#cards.get(item.id);
     if (
       cached?.item.revision === item.revision &&
+      cached.reason === reason &&
       cached.placement === placement
     )
       return cached.card;
@@ -973,6 +1112,7 @@ class ShopPanel extends HTMLElement {
     );
     card.dataset.item = item.id;
     const copy = card.querySelector(".kit-row-copy");
+    if (reason) copy.append(el("span", "equipment-card-meta", reason));
     const stock = el("span", "equipment-card-meta free");
     if (!s.retired && (!s.needs_count || s.available)) {
       stock.append(
@@ -995,7 +1135,7 @@ class ShopPanel extends HTMLElement {
         badges.append(createStatusBadge("Reorder", "info"));
     }
     if (badges.childElementCount) card.append(badges);
-    this.#cards.set(item.id, { item, placement, card });
+    this.#cards.set(item.id, { item, placement, reason, card });
     if (preview)
       this.#illustrate(card, () => preview.append(partPreview(item)));
     return card;
@@ -1011,6 +1151,8 @@ class ShopPanel extends HTMLElement {
   }
 
   #showRoute() {
+    this.#catalog?.abort();
+    this.#checkCatalog = undefined;
     const dialog = this.#get("dialog");
     const machines = this.#route.startsWith("/machines");
     const behind =
@@ -1113,6 +1255,8 @@ class ShopPanel extends HTMLElement {
   }
 
   #show(title) {
+    this.#catalog?.abort();
+    this.#checkCatalog = undefined;
     const dialog = this.#get("dialog");
     const body = this.#get("body");
     const heading = this.#get("heading");
@@ -1783,7 +1927,18 @@ class ShopPanel extends HTMLElement {
       body.append(more);
     }
     const spec = el("details", "kit-disclosure");
-    spec.append(el("summary", null, "Specifications"));
+    spec.append(el("summary", null, "Specifications & files"));
+    this.#catalog = new AbortController();
+    this.#checkCatalog = mountCatalog(spec, p, {
+      el,
+      facts,
+      button,
+      nav: this.#nav,
+      items: () => this.#items,
+      machines: () => this.#fleet.machines,
+      signal: this.#catalog.signal,
+      request: (path, options) => this.#request(path, options),
+    });
     if (p.description) spec.append(el("p", null, p.description));
     const dimensions = Object.entries(measurements)
       .filter(([key]) => p.geometry[key] != null)

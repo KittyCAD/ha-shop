@@ -42,6 +42,7 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
         "/",
         "/assets/shop.js",
         "/assets/assembly.js",
+        "/assets/catalog.js",
         "/assets/machines.js",
         "/assets/search.js",
         "/assets/kit.js",
@@ -392,4 +393,179 @@ async fn the_report_seen_during_pairing_must_still_be_current() {
             .contains("T4")
     );
     server.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn catalog_auth_quota_digest_repair_and_historical_retention() {
+    use std::{fs, time::SystemTime};
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("inventory.db");
+    let asset_dir = temp.path().join("inventory.db.assets");
+    let bytes = b"%PDF-1.7\n% catalog test\n%%EOF\n";
+    let digest = ha_shop::digest(bytes);
+    let limit = bytes.len() as u64;
+    let store = Store::open_with_budget(&db, limit).await.unwrap();
+    let operator = "test-catalog-operator-example-token";
+    let bridge = "test-catalog-bridge-example-token-only";
+    let reader = "test-catalog-reader-example-token-only";
+    let context = Context::new(store.clone())
+        .with_token(operator, Access::Operator)
+        .unwrap()
+        .with_token(reader, Access::Reader)
+        .unwrap()
+        .with_token(bridge, Access::Bridge)
+        .unwrap();
+    let server = api::start("127.0.0.1:0".parse().unwrap(), context).unwrap();
+    let root = format!("http://{}/v1", server.local_addr());
+    let client = Client::new();
+    let upload = |hash: &str, token: &str, data: &[u8]| {
+        client
+            .put(format!("{root}/assets/{hash}"))
+            .bearer_auth(token)
+            .header("Content-Type", "application/octet-stream")
+            .header("Idempotency-Key", hash)
+            .body(data.to_owned())
+    };
+    let get = || {
+        client
+            .get(format!("{root}/assets/{digest}"))
+            .bearer_auth(reader)
+    };
+    for (token, code) in [("wrong", 401), (reader, 403), (bridge, 403)] {
+        assert_eq!(
+            upload(&digest, token, bytes).send().await.unwrap().status(),
+            code
+        );
+    }
+    for (hash, data, code) in [
+        ("bad".into(), bytes.as_slice(), 400),
+        (ha_shop::digest("wrong"), bytes.as_slice(), 400),
+        (ha_shop::digest("<html>"), b"<html>".as_slice(), 400),
+        (ha_shop::digest("oversize"), &[1; 100], 413),
+    ] {
+        assert_eq!(
+            upload(&hash, operator, data).send().await.unwrap().status(),
+            code
+        );
+    }
+    assert_eq!(fs::read_dir(&asset_dir).unwrap().count(), 0);
+    let (a, b) = tokio::join!(
+        upload(&digest, operator, bytes).send(),
+        upload(&digest, operator, bytes).send()
+    );
+    assert_eq!(a.unwrap().status(), 200);
+    assert_eq!(b.unwrap().status(), 200);
+    assert_eq!(fs::read_dir(&asset_dir).unwrap().count(), 1);
+    assert_eq!(get().send().await.unwrap().status(), 404);
+    assert_eq!(
+        upload(&ha_shop::digest("%PDF-new"), operator, b"%PDF-new")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        413
+    );
+    let product = json!({"id":"vise","name":"Sample","part_number":"V1","kind":"vise"});
+    let create = json!({"id":"box","quantity":1,"product":product});
+    assert_eq!(
+        client
+            .post(format!("{root}/inventory"))
+            .bearer_auth(operator)
+            .header("Idempotency-Key", "seed")
+            .json(&create)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let mut sheet = json!({
+        "product":product,"sources":[{"authority":"manufacturer","part_number":"V1","title":"Vise",
+        "url":"https://example.com/fixture","retrieved_at":"2026-02-02T00:00:00Z"}],
+        "files":[{"label":"Drawing","name":"drawing.pdf","scope":"part","source":0,
+            "file":{"sha256":digest,"bytes":limit,"format":"pdf"}}]
+    });
+    let publish = |key: &str, rev: &str| {
+        client
+            .put(format!("{root}/products/vise/catalog"))
+            .bearer_auth(operator)
+            .header("Idempotency-Key", key)
+            .header("If-Match", rev)
+    };
+    assert_eq!(
+        publish("bad", "\"1\"")
+            .json(&sheet)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        412
+    );
+    assert_eq!(get().send().await.unwrap().status(), 404);
+    assert_eq!(
+        publish("initial", "\"0\"")
+            .json(&sheet)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    sheet["files"] = json!([]);
+    assert_eq!(
+        publish("withdraw", "\"1\"")
+            .json(&sheet)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let file = asset_dir.join(&digest);
+    let mut damaged = bytes.to_vec();
+    damaged[11] = 0;
+    fs::write(&file, damaged).unwrap();
+    assert_eq!(get().send().await.unwrap().status(), 409);
+    assert_eq!(
+        upload(&digest, operator, bytes)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        get().send().await.unwrap().bytes().await.unwrap().as_ref(),
+        bytes
+    );
+    server.close().await.unwrap();
+    store.close().await;
+    let expired = asset_dir.join(ha_shop::digest("orphan"));
+    let recent = asset_dir.join(ha_shop::digest("recent"));
+    fs::write(&expired, b"staged").unwrap();
+    fs::write(&recent, b"staged").unwrap();
+    for path in [&expired, &file] {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
+    let other = Store::open(&temp.path().join("other.db")).await.unwrap();
+    other.close().await;
+    assert!(expired.exists());
+    let reopened = Store::open_with_budget(&db, limit).await.unwrap();
+    assert!(!expired.exists() && recent.exists());
+    assert!(reopened.download(&digest).await.is_ok());
+    assert_eq!(
+        reopened
+            .catalog_changes(0, 100)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        2
+    );
+    reopened.close().await;
 }

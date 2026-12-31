@@ -1,6 +1,7 @@
 //! Both native clients and the Home Assistant adapter use these endpoints.
 //! The adapter authenticates its user and supplies a pseudonymous actor, never
 //! an HA bearer credential. A read-only client cannot impersonate the adapter.
+mod catalog;
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context as _, Result};
@@ -382,6 +383,7 @@ async fn static_asset(_req: Request, path: Path<Id>) -> Result<Response<Body>, H
         "kit.js" => asset("text/javascript", ha_app_ui::SCRIPT),
         "kit.css" => asset("text/css", ha_app_ui::STYLESHEET),
         "assembly.js" => asset("text/javascript", ha_app_ui::web_asset!("assembly.js")),
+        "catalog.js" => asset("text/javascript", ha_app_ui::web_asset!("catalog.js")),
         "machines.js" => asset("text/javascript", ha_app_ui::web_asset!("machines.js")),
         "search.js" => asset("text/javascript", ha_app_ui::web_asset!("search.js")),
         "shop.js" => asset("text/javascript", ha_app_ui::web_asset!("shop.js")),
@@ -400,6 +402,12 @@ fn description() -> Result<ApiDescription<Arc<Context>>> {
         create.into(),
         get_item.into(),
         get_product.into(),
+        catalog::catalog_get.into(),
+        catalog::catalog_put.into(),
+        catalog::catalog_changes.into(),
+        catalog::catalog_fit.into(),
+        catalog::asset_put.into(),
+        catalog::asset_get.into(),
         revise.into(),
         machines.into(),
         haas.into(),
@@ -433,7 +441,7 @@ pub fn openapi() -> Result<serde_json::Value> {
           "description":"Use one stable key for an operation and its retries.",
           "schema":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,96}$"}},
         "IfMatch":{"name":"If-Match","in":"header","required":true,
-          "description":"The quoted revision of the selected inventory item.",
+          "description":"Quoted item revision or, for catalog writes, quoted catalog revision (0 for initial publication).",
           "schema":{"type":"string","example":"\"1\""}}
     });
     let paths = spec["paths"].as_object_mut().context("OpenAPI paths")?;
@@ -443,6 +451,15 @@ pub fn openapi() -> Result<serde_json::Value> {
     {
         for (method, operation) in methods.as_object_mut().context("OpenAPI operations")? {
             operation["security"] = json!([{"bearer":[]}]);
+            if path == "/v1/assets/{sha256}" {
+                let binary = json!({"application/octet-stream":{"schema":{"type":"string","format":"binary"}}});
+                if method == "get" {
+                    operation["responses"] =
+                        json!({"200":{"description":"Verified private file","content":binary}});
+                } else {
+                    operation["requestBody"] = json!({"required":true,"content":binary});
+                }
+            }
             if method == "get" || path.ends_with("/preview") || path.ends_with("/check") {
                 continue;
             }
@@ -453,6 +470,11 @@ pub fn openapi() -> Result<serde_json::Value> {
                 .as_array_mut()
                 .context("OpenAPI parameters")?;
             params.push(json!({"$ref":"#/components/parameters/IdempotencyKey"}));
+            if path == "/v1/assets/{sha256}" {
+                params.push(json!({"name":"Content-Length","in":"header","required":true,
+                    "description":"Unencoded bytes, no chunked uploads. Idempotency-Key equals the lowercase path digest.",
+                    "schema":{"type":"integer","minimum":1,"maximum":crate::assets::MAX_BYTES}}));
+            }
             if path.contains("/{id}/") {
                 params.push(json!({"$ref":"#/components/parameters/IfMatch"}));
             }

@@ -1,6 +1,7 @@
 """Run the released UI on regular Google Chrome and a real, temporary service."""
 
 import asyncio
+import hashlib
 import json
 import os
 from collections.abc import AsyncGenerator, AsyncIterator
@@ -1131,7 +1132,7 @@ async def test_filters_on_the_floor(
     if not await filter_panel.evaluate("el=>el.open"):
         await filter_panel.locator("summary").click()
     await filter_panel.get_by_role(
-        "combobox", name="Machine", exact=True
+        "combobox", name="Installed on", exact=True
     ).select_option("mill")
     await expect(page.locator("#result-count")).to_have_text("2 of 5 items")
     await filter_panel.get_by_role("combobox", name="Status", exact=True).select_option(
@@ -1143,7 +1144,9 @@ async def test_filters_on_the_floor(
     await filter_panel.locator("summary").click()
     await page.screenshot(path=f"{path}-active.png", animations="disabled")
     await page.get_by_role("button", name="Remove Broken").press("Enter")
-    await expect(page.get_by_role("button", name="Remove Mill 01")).to_be_focused()
+    await expect(
+        page.get_by_role("button", name="Remove Installed on Mill 01")
+    ).to_be_focused()
     await expect(page.locator("[data-item]")).to_have_count(2)
     await page.get_by_role("link", name="Machines", exact=True).click()
     await page.get_by_role("link", name="Mill 01").click()
@@ -1317,7 +1320,7 @@ async def test_two_machines_one_bin_never_guesses_the_piece(
     await page.get_by_role("button", name="Refresh inventory").click()
     row = page.locator('[data-item="bit"]')
     await expect(row).to_contain_text("2 available")
-    machine = page.get_by_role("combobox", name="Machine", exact=True)
+    machine = page.get_by_role("combobox", name="Installed on", exact=True)
     await machine.select_option("lathe")
     await expect(row).to_contain_text("Lathe 02 · Position pending")
     await expect(row).not_to_contain_text("T4")
@@ -1411,7 +1414,7 @@ async def test_same_named_machines_with_identical_tools(
 
     await page.route("**/v1/machines", twins)
     await page.get_by_role("button", name="Refresh inventory").click()
-    machine = page.get_by_role("combobox", name="Machine", exact=True)
+    machine = page.get_by_role("combobox", name="Installed on", exact=True)
     await expect(machine).to_contain_text("Shop (mill)")
     await expect(machine).to_contain_text("Shop (lathe)")
     row = page.locator("#item-bit")
@@ -1528,3 +1531,204 @@ async def test_table_finds_serial_sku_and_size_without_confusing_pockets(
     for query in ("T1", "p12", "6mm"):
         await search.fill(query)
         await expect(page.locator("[data-slot]:visible")).to_have_count(0)
+
+
+async def publish_catalog(service: str, revision: int = 0) -> bytes:
+    payload = b"ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;"
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as session:
+        files = []
+        for label, name, body in (
+            ("Manual", "care.pdf", b"%PDF-1.7\ncare\n%%EOF"),
+            ("Manual", "setup.pdf", b"%PDF-1.7\nsetup\n%%EOF"),
+            ("3D model", "example.step", payload),
+        ):
+            digest = hashlib.sha256(body).hexdigest()
+            async with session.put(
+                f"/v1/assets/{digest}",
+                data=body,
+                headers={
+                    "Idempotency-Key": digest,
+                    "Content-Type": "application/octet-stream",
+                },
+            ) as response:
+                assert response.status == 200, await response.text()
+                files.append(
+                    {
+                        "label": label,
+                        "source": 0,
+                        "name": name,
+                        "file": await response.json(),
+                        "scope": "part",
+                    }
+                )
+        for item in ("bit", "taper", "vise"):
+            product = await (await session.get(f"/v1/products/{item}")).json()
+            measurements = []
+            if item == "bit":
+                measurements = [
+                    {
+                        "dimension": "cutting_diameter_mm",
+                        "value": 6 + revision,
+                        "source": 0,
+                    },
+                    {"dimension": "max_rpm", "value": 24000, "source": 0},
+                    {"dimension": "shank_diameter_mm", "value": 6, "source": 0},
+                ]
+            elif item == "vise":
+                measurements = [
+                    {"dimension": "clamping_min_mm", "value": 0, "source": 0},
+                    {"dimension": "clamping_max_mm", "value": 77, "source": 0},
+                ]
+            data = {
+                "product": {
+                    k: product[k]
+                    for k in ("id", "name", "kind", "manufacturer", "part_number")
+                },
+                "sources": [
+                    {
+                        "authority": "manufacturer",
+                        "title": "Example product data",
+                        "part_number": product["part_number"],
+                        "url": "https://example.org/product",
+                        "retrieved_at": "2026-01-01T00:00:00Z",
+                    }
+                ],
+                "profile": {
+                    "measurements": measurements,
+                    "connections": []
+                    if item == "vise"
+                    else [
+                        {
+                            "side": "presents" if item == "bit" else "accepts",
+                            "interface": {"system": "round_shank", "diameter_mm": 6},
+                            "source": 0,
+                        }
+                    ],
+                },
+                "files": files if item == "bit" else files[-1:],
+            }
+            async with session.put(
+                f"/v1/products/{item}/catalog",
+                json=data,
+                headers={
+                    "If-Match": f'"{revision}"',
+                    "Idempotency-Key": f"spec-{item}-{revision}",
+                },
+            ) as response:
+                assert response.status == 200, await response.text()
+    return payload
+
+
+@pytest.mark.parametrize(
+    "width,theme", [(320, "light"), (390, "dark"), (1280, "light")]
+)
+async def test_fit_specs_related_tools_and_verified_file(
+    page: Page, service: str, width: int, theme: Literal["light", "dark"]
+) -> None:
+    payload = await publish_catalog(service)
+    await page.set_viewport_size({"width": width, "height": 844})
+    await page.emulate_media(color_scheme=theme)
+    await embedded_panel(page)
+    requests: list[str] = []
+    page.on("request", lambda r: requests.append(r.url))
+    panel = page.locator("#equipment-filters")
+    if not await panel.evaluate("el=>el.open"):
+        await panel.locator("summary").click()
+    kind = panel.get_by_role("combobox", name="Find a fit")
+    await kind.select_option("stock_mm")
+    await panel.get_by_label("Stock width (mm)").fill("77")
+    await expect(page.locator("[data-item]")).to_have_count(1)
+    await expect(page.locator("[data-item]")).to_contain_text("Opening 0–77 mm")
+    await kind.select_option("drill_mm")
+    size = panel.get_by_label("Diameter (mm)")
+    await size.fill("6")
+    row = page.locator('[data-item="bit"]')
+    await expect(row).to_contain_text("Cutting Ø6 mm")
+    folder = Path("artifacts/ui")
+    await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
+    path = folder / f"{width}-{theme}-catalog"
+    await page.screenshot(path=f"{path}-fit.png", animations="disabled", full_page=True)
+    finish = panel.get_by_role("button", name="Results (1)")
+    await expect_touch_target(finish)
+    if width == 390:
+        await size.press("Enter")
+    else:
+        await finish.click()
+    await expect(panel.locator("summary")).to_be_focused()
+    await expect(size).to_be_hidden()
+    await expect(row).to_be_in_viewport(ratio=1)
+    await page.screenshot(path=f"{path}-results.png", animations="disabled")
+    await row.click()
+    dialog = page.get_by_role("dialog")
+    await expect(dialog.get_by_role("heading", name="History")).to_be_visible()
+    assert not any("/catalog" in u and "/fit" not in u for u in requests)
+    await dialog.get_by_text("Specifications & files", exact=True).click()
+    download = dialog.get_by_role("button", name="Save 3D model")
+    await expect(download).to_be_visible()
+    await expect_touch_target(download)
+    assert not any("/v1/assets/" in u for u in requests)
+    await dialog.get_by_text("Matching equipment", exact=True).click()
+    mate = dialog.get_by_role("link", name="ER32 collet chuck")
+    await expect(mate).to_contain_text("Ø6 mm shank")
+    await dialog.locator(".catalog").evaluate("el=>el.scrollIntoView({block:'start'})")
+    await page.screenshot(path=f"{path}-files.png", animations="disabled")
+    assert await dialog.locator("#body").evaluate(
+        "el=>el.scrollWidth<=el.clientWidth+1"
+    )
+    async with page.expect_download() as pending:
+        await download.click()
+    saved = await pending.value
+    assert saved.suggested_filename == "example.step"
+    file = await saved.path()
+    assert await asyncio.to_thread(file.read_bytes) == payload
+    extra = dialog.get_by_text("More files (2)", exact=True)
+    await expect(dialog.get_by_role("button", name="Save Manual")).to_have_count(0)
+    await extra.click()
+    await expect(
+        dialog.get_by_role("button", name="Save Manual · PDF · care.pdf")
+    ).to_be_visible()
+    await expect(
+        dialog.get_by_role("button", name="Save Manual · PDF · setup.pdf")
+    ).to_be_visible()
+    await extra.click()
+    await dialog.get_by_text("All specifications & sources").click()
+    await expect(dialog.get_by_text("24000 rpm", exact=True)).to_be_visible()
+    await mate.click()
+    await expect(
+        dialog.get_by_role("heading", name="ER32 collet chuck")
+    ).to_be_visible()
+    await page.keyboard.press("Escape")
+    await expect(dialog).to_be_hidden()
+    await page.locator("#clear").click()
+    await expect(page.locator("[data-item]")).to_have_count(5)
+
+
+async def test_catalog_only_correction_invalidates_filter(
+    page: Page, service: str
+) -> None:
+    await publish_catalog(service)
+    panel = page.locator("#equipment-filters")
+    if not await panel.evaluate("el=>el.open"):
+        await panel.locator("summary").click()
+    await panel.get_by_role("combobox", name="Find a fit").select_option("drill_mm")
+    await panel.get_by_label("Diameter (mm)").fill("6")
+    await expect(page.locator('[data-item="bit"]')).to_be_visible()
+    await publish_catalog(service, 1)
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(page.get_by_text("No matching items")).to_be_visible()
+    await panel.get_by_label("Diameter (mm)").fill("7")
+    await expect(page.locator('[data-item="bit"]')).to_contain_text("Cutting Ø7 mm")
+
+
+async def test_catalog_denial_clears_the_open_item(page: Page) -> None:
+    await embedded_panel(page)
+    await page.route(
+        "**/v1/products/bit/catalog", lambda route: route.fulfill(status=403)
+    )
+    await page.locator('[data-item="bit"]').click()
+    await page.get_by_text("Specifications & files", exact=True).click()
+    await expect(page.get_by_role("dialog")).to_be_hidden()
+    await expect(page.locator("[data-item]")).to_have_count(0)
+    await expect(page.locator("#problem")).to_contain_text("permission")

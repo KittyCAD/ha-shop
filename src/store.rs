@@ -8,6 +8,7 @@ use sqlx::{
 
 use crate::{
     VERSION,
+    assets::{Assets, DEFAULT_BUDGET},
     error::Error::{self, Conflict, Invalid, NotFound, Revision},
     haas::{Directory, Fleet, MachineTools},
     model::{
@@ -17,10 +18,11 @@ use crate::{
     ramp::{Apply, Decision, Preview, Proposed, RampBatch},
 };
 
+mod catalog;
 mod provenance;
 
 #[derive(Clone)]
-pub struct Store(SqlitePool, Directory);
+pub struct Store(SqlitePool, Directory, pub(crate) Assets);
 
 #[derive(FromRow)]
 struct ItemRow {
@@ -132,6 +134,9 @@ impl From<i64> for EventRevision {
 
 impl Store {
     pub async fn open(path: &Path) -> Result<Self, Error> {
+        Self::open_with_budget(path, DEFAULT_BUDGET).await
+    }
+    pub async fn open_with_budget(path: &Path, budget: u64) -> Result<Self, Error> {
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -143,7 +148,16 @@ impl Store {
             .connect_with(options)
             .await?;
         sqlx::migrate!().run(&pool).await?;
-        Ok(Self(pool, Directory::default()))
+        let published: BTreeSet<String> = sqlx::query_scalar(catalog::PUBLISHED)
+            .fetch_all(&pool)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(Self(
+            pool,
+            Directory::default(),
+            Assets::open(path, budget, &published).await?,
+        ))
     }
     pub fn directory(&self) -> &Directory {
         &self.1
