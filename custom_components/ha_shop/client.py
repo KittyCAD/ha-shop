@@ -39,6 +39,40 @@ class AuthError(ShopError):
     """The service requires a different bridge credential."""
 
 
+def _check_download(
+    response: ClientResponse, digest: str, sent: dict[str, str]
+) -> None:
+    """Validate the selected representation before sending any bytes to HA."""
+    tag = response.headers.get("ETag")
+    if tag != f'"{digest}"' and not (response.status == 200 and tag is None):
+        raise ShopError
+    if response.status == 304:
+        if "If-None-Match" not in sent:
+            raise ShopError
+        return
+    span = response.headers.get("Content-Range", "")
+    if response.status == 416:
+        match = re.fullmatch(r"bytes \*/([0-9]{1,8})", span)
+        if not match or "Range" not in sent or not 0 < int(match[1]) <= MAX_ASSET_BYTES:
+            raise ShopError
+        return
+    length = response.content_length or 0
+    if (
+        response.content_type != "application/octet-stream"
+        or not 0 < length <= MAX_ASSET_BYTES
+    ):
+        raise ShopError
+    if response.status == 206:
+        match = re.fullmatch(r"bytes ([0-9]{1,8})-([0-9]{1,8})/([0-9]{1,8})", span)
+        if not match or "Range" not in sent:
+            raise ShopError
+        first, last, size = map(int, match.groups())
+        if not first <= last < size <= MAX_ASSET_BYTES or length != last - first + 1:
+            raise ShopError
+    elif span:
+        raise ShopError
+
+
 @dataclass(frozen=True, slots=True)
 class Summary:
     """Only these non-identifying totals go into the HA state machine."""
@@ -106,17 +140,28 @@ class ShopClient:
         *,
         data: AsyncIterator[bytes] | None = None,
         size: int = 0,
+        byte_range: str | None = None,
+        if_range: str | None = None,
+        if_none_match: str | None = None,
     ) -> AsyncGenerator[ClientResponse]:
         """Keep large files streaming in both directions, outside JSON limits."""
         if not re.fullmatch("[a-f0-9]{64}", digest):
             raise ShopError
         headers = self._headers(principal, write=data is not None)
+        headers["Accept-Encoding"] = "identity"
         if data is not None:
             if not 0 < size <= MAX_ASSET_BYTES:
                 raise ShopError
             headers["Content-Type"] = "application/octet-stream"
             headers["Idempotency-Key"] = digest
             headers["Content-Length"] = str(size)
+        else:
+            if byte_range is not None:
+                headers["Range"] = byte_range
+                if if_range is not None:
+                    headers["If-Range"] = if_range
+            if if_none_match is not None:
+                headers["If-None-Match"] = if_none_match
         try:
             async with (
                 asyncio.timeout(ASSET_TIMEOUT_SECONDS),
@@ -133,12 +178,8 @@ class ShopClient:
                     raise AuthError
                 if response.headers.get("Content-Encoding"):
                     raise ShopError
-                if data is None and response.status == 200:
-                    if (
-                        response.content_type != "application/octet-stream"
-                        or not 0 < (response.content_length or 0) <= MAX_ASSET_BYTES
-                    ):
-                        raise ShopError
+                if data is None and response.status in {200, 206, 304, 416}:
+                    _check_download(response, digest, headers)
                 elif (
                     response.status not in {200, 400, 404, 409, 413}
                     or response.content_type != "application/json"
@@ -163,6 +204,8 @@ class ShopClient:
         if not path.startswith("/v1/"):
             raise ShopError
         headers = self._headers(principal, write=method != "GET")
+        # Bound the decoded reply here; negotiate compression once, at the HA edge.
+        headers["Accept-Encoding"] = "identity"
         if method != "GET":
             headers["Content-Type"] = "application/json"
             if key is not None:

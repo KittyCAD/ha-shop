@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.2
+
+- Transfer smaller specifications and model files through Home Assistant.
+  The panel shows download progress and verifies the decoded file before saving.
+- Recheck a saved file without transferring it again or fetch part of a file
+  with a byte range. Both paths still require access and a verified file.
+
 ## 0.5.1
 
 - Show collet sizes together so matching equipment is easier to reach.

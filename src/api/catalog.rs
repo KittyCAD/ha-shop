@@ -1,11 +1,7 @@
 use dropshot::{Body, HttpError, Path, Query, StreamingBody, TypedBody, endpoint};
-use futures_util::TryStreamExt;
 use http::Response;
-use http_body::Frame;
-use http_body_util::StreamBody;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use tokio_util::io::ReaderStream;
 
 use crate::{
     api::{Id, Page, Reply, Request, authenticate, header, reply, revision, writer},
@@ -116,20 +112,5 @@ pub(super) async fn asset_get(
         .store
         .download(&path.into_inner().sha256)
         .await?;
-    let stream = ReaderStream::with_capacity(file, 64 * 1024).map_ok(Frame::data);
-    Ok(Response::builder()
-        .header("content-type", "application/octet-stream")
-        .header("content-length", blob.bytes)
-        .header(
-            "content-disposition",
-            format!(
-                "attachment; filename=\"{}.{}\"",
-                blob.sha256,
-                blob.format.extension()
-            ),
-        )
-        .header("x-content-type-options", "nosniff")
-        .header("cache-control", "no-store")
-        .header("content-security-policy", "default-src 'none'; sandbox")
-        .body(Body::wrap(StreamBody::new(stream)))?)
+    crate::api::download::serve(req.request.headers(), &blob, file).await
 }

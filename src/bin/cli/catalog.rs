@@ -239,7 +239,20 @@ async fn download(api: &Api, digest: &str, dest: &Path) -> Result<()> {
         "Shop API {}",
         response.status()
     );
-    let len = response.content_length().context("missing file length")?;
+    // reqwest removes Content-Length when it decodes a gzip representation.
+    // Check the original file length, never the compressed transfer size.
+    let len = response
+        .content_length()
+        .or_else(|| {
+            response
+                .headers()
+                .get("x-shop-file-size")?
+                .to_str()
+                .ok()?
+                .parse()
+                .ok()
+        })
+        .context("missing file length")?;
     ensure!(
         (1..=assets::MAX_BYTES).contains(&len),
         "unexpected file size"
@@ -252,7 +265,11 @@ async fn download(api: &Api, digest: &str, dest: &Path) -> Result<()> {
     let mut temp = opts.open(&path).await?;
     let pending = Pending(path);
     let mut inspector = Inspector::default();
+    let mut remaining = len;
     while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url())? {
+        remaining = remaining
+            .checked_sub(chunk.len() as u64)
+            .context("file exceeds advertised length")?;
         inspector.update(&chunk)?;
         temp.write_all(&chunk).await?;
     }

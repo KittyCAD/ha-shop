@@ -1734,6 +1734,57 @@ async def test_fit_specs_related_tools_and_verified_file(
     await expect(page.locator("[data-item]")).to_have_count(5)
 
 
+async def test_compressed_model_checks_decoded_size_before_saving(
+    page: Page, service: str
+) -> None:
+    payload = await publish_catalog(service)
+    await embedded_panel(page)
+    # Fetch exposes decoded bytes. Content-Length can be absent or refer to
+    # the encoded representation, so deliver the second half on demand.
+    await page.evaluate(
+        """async () => {
+         const original = window.fetch;
+         window.fetch = async (...args) => {
+           const result = await original(...args);
+           if (!String(args[0]).includes('/v1/assets/')) return result;
+           const model = new Uint8Array(await result.arrayBuffer());
+           const middle = Math.floor(model.length / 2);
+           const stream = new ReadableStream({
+             start(controller) {
+               controller.enqueue(model.subarray(0, middle));
+               window.finishFile = (corrupt) => {
+                 if (corrupt) controller.enqueue(new Uint8Array(model.length));
+                 else controller.enqueue(model.subarray(middle));
+                 controller.close();
+               };
+             }
+           });
+           return new Response(stream,{headers:{
+             'Content-Encoding':'gzip',
+             'X-Shop-File-Size':String(model.length),
+             'Content-Type':'application/octet-stream',
+           }});
+         };
+        }"""
+    )
+    await page.locator('[data-item="bit"]').click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_text("Specifications & files", exact=True).click()
+    save = dialog.get_by_role("button", name="Save 3D model")
+    percent = len(payload) // 2 * 100 // len(payload)
+    halfway = dialog.get_by_text(f"Downloading · {percent}%")
+    await save.click()
+    await expect(halfway).to_be_visible()
+    await page.evaluate("window.finishFile(true)")
+    await expect(dialog.get_by_text("Download failed. Try again.")).to_be_visible()
+    await save.click()
+    await expect(halfway).to_be_visible()
+    async with page.expect_download() as pending:
+        await page.evaluate("window.finishFile(false)")
+    path = await (await pending.value).path()
+    assert await asyncio.to_thread(path.read_bytes) == payload
+
+
 async def test_catalog_only_correction_invalidates_filter(
     page: Page, service: str
 ) -> None:

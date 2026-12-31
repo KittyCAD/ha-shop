@@ -1,6 +1,7 @@
 """A real HA Core, HTTP client and Rust backend. No test double for the stock API."""
 
 import asyncio
+import gzip
 import hashlib
 import json
 import os
@@ -593,6 +594,7 @@ async def test_catalog_streaming_uses_real_roles_and_separate_revision(
     entry: ShopEntry,
     hass_client: ClientSessionGenerator,
     local_auth: AuthProvider,
+    tmp_path: Path,
 ) -> None:
     user, token = await identity(hass, GROUP_ID_USER)
     _, read_token = await identity(hass, GROUP_ID_READ_ONLY)
@@ -623,6 +625,7 @@ async def test_catalog_streaming_uses_real_roles_and_separate_revision(
     descriptor = await result.json()
     assert descriptor == {"format": "step", "sha256": digest, "bytes": len(payload)}
     assert (await reader.get(path)).status == 404
+    assert (await reader.get(path, headers={"If-None-Match": "*"})).status == 404
     body = {
         "product": {
             k: product[k] for k in ("id", "name", "kind", "manufacturer", "part_number")
@@ -674,9 +677,86 @@ async def test_catalog_streaming_uses_real_roles_and_separate_revision(
     ).status == 400
     history = await reader.get(f"{PREFIX}/catalog/changes?after=0")
     assert len((await history.json())["entries"]) == 1
-    response = await reader.get(path)
+    response = await reader.get(path, headers={"Accept-Encoding": "identity"})
     assert response.content_length == len(payload)
     assert response.headers["Cache-Control"] == "no-store"
     assert response.headers["Content-Disposition"].startswith("attachment;")
     assert response.headers["X-Content-Type-Options"] == "nosniff"
     assert await response.read() == payload
+    validator = f'"{digest}"'
+    assert response.headers.get("ETag") == validator
+    assert response.headers["Accept-Ranges"] == "bytes"
+    repeat = {"If-None-Match": validator}
+    assert (await anon.get(path, headers=repeat)).status == 401
+    cached = await reader.get(path, headers=repeat)
+    assert cached.status == 304
+    assert cached.headers["Cache-Control"] == "no-store"
+    assert cached.headers["ETag"] == validator
+    assert not await cached.read()
+    offset = len(payload) - 1024
+    partial = await reader.get(
+        path, headers={"Range": f"bytes={offset}-", "If-Range": validator}
+    )
+    assert partial.status == 206
+    assert partial.headers["Content-Range"] == (
+        f"bytes {offset}-{len(payload) - 1}/{len(payload)}"
+    )
+    assert partial.content_length == 1024
+    assert await partial.read() == payload[offset:]
+    restarted = await reader.get(
+        path, headers={"Range": "bytes=128-", "If-Range": '"other"'}
+    )
+    assert restarted.status == 200
+    assert "Content-Encoding" not in restarted.headers
+    assert await restarted.read() == payload
+    invalid = await reader.get(path, headers={"Range": f"bytes={len(payload)}-"})
+    assert invalid.status == 416
+    assert invalid.headers["Content-Range"] == f"bytes */{len(payload)}"
+    assert not await invalid.read()
+    zipped = await reader.get(
+        route, headers={"Accept-Encoding": "gzip"}, auto_decompress=False
+    )
+    assert zipped.headers.get("Content-Encoding") == "gzip"
+    assert "accept-encoding" in zipped.headers["Vary"].lower()
+    assert json.loads(gzip.decompress(await zipped.read())) == await read.json()
+    compressed = await reader.get(
+        path, headers={"Accept-Encoding": "br, gzip"}, auto_decompress=False
+    )
+    assert compressed.headers.get("Content-Encoding") == "gzip"
+    assert "accept-encoding" in compressed.headers["Vary"].lower()
+    assert compressed.headers["X-Shop-File-Size"] == str(len(payload))
+    assert compressed.headers["ETag"] == f"W/{validator}"
+    encoded = await compressed.read()
+    assert len(encoded) < len(payload) // 10
+    assert gzip.decompress(encoded) == payload
+    reuse = await reader.get(
+        path, headers={"If-None-Match": compressed.headers["ETag"]}
+    )
+    assert reuse.status == 304
+    assert not await reuse.read()
+    refused = await reader.get(path, headers={"Accept-Encoding": "gzip;q=0, *"})
+    assert "Content-Encoding" not in refused.headers
+    assert await refused.read() == payload
+    # Use the real CLI: a decoder must not compare the compressed length
+    # with the length in the catalog, or save the encoded representation.
+    model = tmp_path / "saved.step"
+    cli = Path(os.environ.get("SHOP_TEST_SERVER", "target/debug/shop-server"))
+    process = await asyncio.create_subprocess_exec(
+        str(cli.with_name("ha-shop")),
+        "--transport",
+        "home-assistant",
+        "catalog",
+        "download",
+        digest,
+        "--output",
+        str(model),
+        env={
+            "HOME_ASSISTANT_URL": str(reader.make_url("/").origin()),
+            "HOME_ASSISTANT_TOKEN": read_token,
+        },
+        stdout=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await process.communicate()
+    assert process.returncode == 0
+    assert json.loads(stdout) == descriptor
+    assert await asyncio.to_thread(model.read_bytes) == payload
