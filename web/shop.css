@@ -206,6 +206,17 @@ a.equipment-card {
   color: inherit;
   line-height: 1.35;
 }
+/* Keep every inventory link searchable. Estimate only until first paint;
+   the Kit stacks the status below the name on narrow screens. */
+#rows > .equipment-card {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 3.75rem;
+}
+@media (max-width: 600px) {
+  #rows > .equipment-card {
+    contain-intrinsic-block-size: auto 5.25rem;
+  }
+}
 .equipment-card .kit-row-media {
   width: clamp(3.25rem, 15vw, 4.75rem);
 }

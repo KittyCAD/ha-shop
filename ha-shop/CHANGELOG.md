@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- Show collet sizes together so matching equipment is easier to reach.
+- Skip offscreen row layout while filtering large inventories.
+
 ## 0.5.0
 
 - Open **Specifications & files** for cited data, matching equipment

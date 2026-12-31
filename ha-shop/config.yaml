@@ -1,5 +1,5 @@
 name: Shop
-version: "0.5.0"
+version: "0.5.1"
 slug: ha_shop
 description: Local tooling, workholding and machine inventory
 url: https://github.com/KittyCAD/ha-shop
