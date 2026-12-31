@@ -96,7 +96,13 @@ function keyFacts(sheet) {
       "Rated force",
       force.toLocaleString() + " N at " + torque + " N·m",
     ]);
+  // A collet set lists discrete sizes, not a continuous clamping range.
+  const shanks = new Set();
   for (const port of sheet.profile.connections) {
+    if (port.side === "accepts" && port.interface.system === "round_shank") {
+      shanks.add(port.interface.diameter_mm);
+      continue;
+    }
     if (
       port.side === "presents" &&
       port.interface.system === "round_shank" &&
@@ -106,6 +112,13 @@ function keyFacts(sheet) {
     details.push([
       port.side === "presents" ? "Fitting" : "Accepts",
       connection(port),
+    ]);
+  }
+  if (shanks.size) {
+    const sizes = [...shanks].sort((a, b) => a - b);
+    details.push([
+      "Accepts",
+      "Ø" + sizes.join(", ") + (sizes.length === 1 ? " mm shank" : " mm shanks"),
     ]);
   }
   return details;
@@ -235,6 +248,21 @@ function references(parent, sheet, ui) {
   parent.append(details);
 }
 
+// Keep the disclosure and its results together. Scroll only the dialog, and
+// don't pull the operator back if they scrolled away during the request.
+function reveal(section, content) {
+  const body = section.closest(".dialog-body");
+  if (!body) return;
+  const viewport = body.getBoundingClientRect();
+  const top = section.getBoundingClientRect().top;
+  if (
+    top > viewport.top &&
+    top < viewport.bottom &&
+    content.getBoundingClientRect().bottom > viewport.bottom
+  )
+    body.scrollTop += top - viewport.top;
+}
+
 function matches(parent, sheet, revision, ui) {
   const { el, nav } = ui;
   const details = el("details", "kit-disclosure");
@@ -326,6 +354,8 @@ function matches(parent, sheet, revision, ui) {
         result.replaceChildren(
           el("p", "secondary", "Could not check matches. Reopen to retry."),
         );
+    } finally {
+      if (!signal.aborted) reveal(details, result);
     }
   };
 }
@@ -430,19 +460,7 @@ export function mountCatalog(spec, product, context) {
       }
       references(target, sheet, ui);
       target.append(el("p", "eyebrow", "Inventory record"));
-      // The disclosure starts near the bottom on phones. Keep its heading
-      // and first file together without scrolling the inventory underneath.
-      const body = spec.closest(".dialog-body");
-      const first = target.querySelector("button") ?? target;
-      if (
-        body &&
-        first.getBoundingClientRect().bottom >
-          body.getBoundingClientRect().bottom
-      ) {
-        const offset =
-          spec.getBoundingClientRect().top - body.getBoundingClientRect().top;
-        if (offset > 0) body.scrollTop += offset;
-      }
+      reveal(spec, target.querySelector("button") ?? target);
     } catch {
       if (!signal.aborted)
         status.textContent = "Catalog unavailable. Reopen to retry.";

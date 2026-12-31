@@ -768,6 +768,12 @@ async def test_full_shop_on_a_phone(service: str, page: Page) -> None:
     last_card = page.get_by_role("link", name="Stub drill 412")
     await last_card.scroll_into_view_if_needed()
     await expect(last_card.locator(".kit-preview svg")).to_be_visible()
+    await last_card.press("Enter")
+    dialog = page.get_by_role("dialog")
+    await expect(dialog.get_by_role("heading", name="Stub drill 412")).to_be_visible()
+    await page.keyboard.press("Escape")
+    await expect(last_card).to_be_focused()
+    await expect(last_card).to_be_in_viewport()
     search = page.get_by_role("searchbox")
     await search.fill("3mm")
     await expect(page.locator("#rows [data-item]")).to_have_count(1)
@@ -1566,6 +1572,7 @@ async def publish_catalog(service: str, revision: int = 0) -> bytes:
         for item in ("bit", "taper", "vise"):
             product = await (await session.get(f"/v1/products/{item}")).json()
             measurements = []
+            shanks: tuple[float, ...] = ()
             if item == "bit":
                 measurements = [
                     {
@@ -1576,6 +1583,9 @@ async def publish_catalog(service: str, revision: int = 0) -> bytes:
                     {"dimension": "max_rpm", "value": 24000, "source": 0},
                     {"dimension": "shank_diameter_mm", "value": 6, "source": 0},
                 ]
+                shanks = (6,)
+            elif item == "taper":
+                shanks = (6.35, *range(20, 3, -1))
             elif item == "vise":
                 measurements = [
                     {"dimension": "clamping_min_mm", "value": 0, "source": 0},
@@ -1597,14 +1607,13 @@ async def publish_catalog(service: str, revision: int = 0) -> bytes:
                 ],
                 "profile": {
                     "measurements": measurements,
-                    "connections": []
-                    if item == "vise"
-                    else [
+                    "connections": [
                         {
                             "side": "presents" if item == "bit" else "accepts",
-                            "interface": {"system": "round_shank", "diameter_mm": 6},
+                            "interface": {"system": "round_shank", "diameter_mm": size},
                             "source": 0,
                         }
+                        for size in shanks
                     ],
                 },
                 "files": files if item == "bit" else files[-1:],
@@ -1619,6 +1628,26 @@ async def publish_catalog(service: str, revision: int = 0) -> bytes:
             ) as response:
                 assert response.status == 200, await response.text()
     return payload
+
+
+async def test_collet_sizes_leave_matches_in_reach(page: Page, service: str) -> None:
+    await publish_catalog(service)
+    await page.set_viewport_size({"width": 390, "height": 844})
+    await embedded_panel(page)
+    await page.get_by_role("link", name="ER32 collet chuck").click()
+    dialog = page.get_by_role("dialog")
+    await dialog.get_by_text("Specifications & files", exact=True).click()
+    matches = dialog.get_by_text("Matching equipment", exact=True)
+    await expect(matches).to_be_in_viewport(ratio=1)
+    await expect(dialog.locator(".catalog > dl")).to_contain_text(
+        "4, 5, 6, 6.35, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20"
+    )
+    await matches.click()
+    mate = dialog.get_by_role("link", name="Carbide drill")
+    await expect(mate).to_be_in_viewport(ratio=1)
+    await expect(matches).to_be_in_viewport()
+    await dialog.get_by_text("All specifications & sources").click()
+    await expect(dialog.get_by_text("Ø6.35 mm shank", exact=True)).to_be_visible()
 
 
 @pytest.mark.parametrize(
