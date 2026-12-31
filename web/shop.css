@@ -96,8 +96,9 @@ span {
 .catalog .kit-detail-list {
   grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
 }
-.catalog .kit-row-status {
+.catalog .kit-ledger-value {
   min-height: var(--control-size);
+  align-self: center;
 }
 .catalog img {
   display: block;

@@ -373,7 +373,7 @@ class ShopPanel extends HTMLElement {
                 <label>Installed on<select id="machine-filter"><option value="">All</option></select></label>
                 <label>Manufacturer<select id="maker"><option value="">All</option></select></label>
                 <label>Location<select id="location"><option value="">All</option></select></label>
-                <label>Find a fit<select id="fit"><option value="">All</option><option value="stock_mm">Vise for stock</option><option value="drill_mm">Drill by diameter</option></select></label>
+                <label>Find a fit<select id="fit"><option value="">All</option><option value="stock_mm">Vise</option><option value="drill_mm">Drill</option></select></label>
                 <label hidden><span id="fit-label"></span><input id="fit-size" type="number" min="0" max="1000000" step="any" inputmode="decimal" placeholder="mm"></label>
               </div>
             </details>

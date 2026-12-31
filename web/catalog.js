@@ -138,8 +138,8 @@ function downloads(parent, files, ui) {
   const { el, button } = ui;
   const ledger = el("div", "kit-ledger");
   for (const a of files) {
-    const row = el("div", "kit-ledger-row kit-record-row");
-    const copy = el("span", "kit-row-copy");
+    const row = el("div", "kit-ledger-row");
+    const copy = el("span");
     const details = [formats[a.file.format], size(a.file.bytes)];
     if (a.scope === "family") details.push("Product family");
     const meta = el("span", "equipment-card-meta", details.join(" · "));
@@ -172,7 +172,7 @@ function downloads(parent, files, ui) {
           setButtonBusy(save, false);
         }
       },
-      "quiet kit-row-status",
+      "quiet kit-ledger-value",
     );
     save.setAttribute("aria-label", "Save " + a.label + " · " + details[0]);
     row.append(copy, save);
@@ -402,6 +402,19 @@ export function mountCatalog(spec, product, context) {
       }
       references(target, sheet, ui);
       target.append(el("p", "eyebrow", "Inventory record"));
+      // The disclosure starts near the bottom on phones. Keep its heading
+      // and first file together without scrolling the inventory underneath.
+      const body = spec.closest(".dialog-body");
+      const first = target.querySelector("button") ?? target;
+      if (
+        body &&
+        first.getBoundingClientRect().bottom >
+          body.getBoundingClientRect().bottom
+      ) {
+        const offset =
+          spec.getBoundingClientRect().top - body.getBoundingClientRect().top;
+        if (offset > 0) body.scrollTop += offset;
+      }
     } catch {
       if (!signal.aborted)
         status.textContent = "Catalog unavailable. Reopen to retry.";
