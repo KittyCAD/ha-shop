@@ -126,6 +126,29 @@ schema](../openapi/api.json) describes the typed fields and headers.
 | GET /catalog/fit | One selector: stock_mm, drill_mm (optional depth_mm), with_product, or machine_id |
 | GET /catalog/changes | Immutable entries after a sequence, limit 1–100, next_cursor and has_more |
 
+### Fast reads
+
+Reuse one HTTPS connection. Fetch the product sheet directly instead of
+listing the inventory for every lookup. It contains file descriptors, not
+the binaries. Request gzip (`curl --compressed`) for JSON and for downloads
+through Home Assistant. Verify the **decoded** length against `file.bytes`
+and the SHA-256 against `file.sha256`. `Content-Length` is the transfer
+length and may be absent. The CLI and panel do this for you.
+
+For an attachment you already saved and verified, send its ETag in
+`If-None-Match`. A match returns **304** with no body. Shop checks access,
+publication and file integrity first. Never reuse a result after a denial.
+File validators refer to content, not to the current product revision.
+
+For a PDF viewer or an interrupted download, request a single byte range
+such as `Range: bytes=0-65535`. Ranges refer to the original bytes. Expect
+**206** with `Content-Range`, or **416** with `bytes */size` outside the file.
+To resume, supply the strong ETag of the original file in `If-Range`.
+On **200**, replace the partial download rather than appending. Hash the
+whole file before using it.
+
+### Offline copies and limits
+
 For offline use, persist both the [inventory feed](architecture.md) and the
 catalog cursor independently. Start with the inventory snapshot and catalog
 cursor 0. Upsert by product ID and revision. Download only missing hashes and

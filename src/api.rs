@@ -2,6 +2,7 @@
 //! The adapter authenticates its user and supplies a pseudonymous actor, never
 //! an HA bearer credential. A read-only client cannot impersonate the adapter.
 mod catalog;
+mod download;
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context as _, Result};
@@ -454,8 +455,37 @@ pub fn openapi() -> Result<serde_json::Value> {
             if path == "/v1/assets/{sha256}" {
                 let binary = json!({"application/octet-stream":{"schema":{"type":"string","format":"binary"}}});
                 if method == "get" {
-                    operation["responses"] =
-                        json!({"200":{"description":"Verified private file","content":binary}});
+                    let params = operation["parameters"]
+                        .as_array_mut()
+                        .context("asset parameters")?;
+                    for (name, description) in [
+                        (
+                            "If-None-Match",
+                            "Saved file ETag. A match returns 304 after authorization and file verification.",
+                        ),
+                        (
+                            "Range",
+                            "One byte range of the original file, for example bytes=0-65535.",
+                        ),
+                        (
+                            "If-Range",
+                            "Strong ETag for resuming. A mismatch returns the entire file.",
+                        ),
+                    ] {
+                        params.push(json!({"name":name,"in":"header","description":description,"schema":{"type":"string"}}));
+                    }
+                    let tag = json!({"description":"Quoted file SHA-256, weak on encoded transfers.","schema":{"type":"string"}});
+                    let range = json!({"schema":{"type":"string"}});
+                    operation["responses"] = json!({
+                        "200":{"description":"Verified private file","content":binary,"headers":{
+                            "ETag":tag, "Accept-Ranges":{"schema":{"type":"string","enum":["bytes"]}},
+                            "X-Shop-File-Size":{"description":"Decoded bytes, independent of transfer encoding.",
+                                "schema":{"type":"integer","minimum":1,"maximum":crate::assets::MAX_BYTES}}}},
+                        "206":{"description":"Unencoded byte range","content":binary,
+                            "headers":{"ETag":tag,"Content-Range":range}},
+                        "304":{"description":"Verified file unchanged","headers":{"ETag":tag}},
+                        "416":{"description":"Range outside the file","headers":{"Content-Range":range}}
+                    });
                 } else {
                     operation["requestBody"] = json!({"required":true,"content":binary});
                 }
@@ -491,6 +521,7 @@ pub fn start(bind: SocketAddr, ctx: Context) -> Result<HttpServer<Arc<Context>>>
             bind_address: bind,
             default_request_body_max_bytes: 1024 * 1024,
             default_handler_task_mode: dropshot::HandlerTaskMode::Detached,
+            compression: dropshot::CompressionConfig::Gzip,
             ..Default::default()
         },
         description()?,

@@ -458,6 +458,16 @@ async fn catalog_auth_quota_digest_repair_and_historical_retention() {
     assert_eq!(fs::read_dir(&asset_dir).unwrap().count(), 1);
     assert_eq!(get().send().await.unwrap().status(), 404);
     assert_eq!(
+        get()
+            .header("If-None-Match", "*")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404,
+        "staged data is private even on a conditional request"
+    );
+    assert_eq!(
         upload(&ha_shop::digest("%PDF-new"), operator, b"%PDF-new")
             .send()
             .await
@@ -527,6 +537,16 @@ async fn catalog_auth_quota_digest_repair_and_historical_retention() {
     fs::write(&file, damaged).unwrap();
     assert_eq!(get().send().await.unwrap().status(), 409);
     assert_eq!(
+        get()
+            .header("If-None-Match", "*")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        409,
+        "a checksum failure must never look like a cache hit"
+    );
+    assert_eq!(
         upload(&digest, operator, bytes)
             .send()
             .await
@@ -537,6 +557,88 @@ async fn catalog_auth_quota_digest_repair_and_historical_retention() {
     assert_eq!(
         get().send().await.unwrap().bytes().await.unwrap().as_ref(),
         bytes
+    );
+    let etag = format!("\"{digest}\"");
+    let response = get()
+        .header("Accept-Encoding", "identity")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.headers().get(ETAG).and_then(|h| h.to_str().ok()),
+        Some(etag.as_str())
+    );
+    assert_eq!(response.headers()["accept-ranges"], "bytes");
+    for validator in [
+        "*".to_string(),
+        etag.clone(),
+        format!("\"other\", W/{etag}"),
+    ] {
+        let cached = get()
+            .header("If-None-Match", validator)
+            .header("Range", "bytes=2-4")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cached.status(), 304);
+        assert_eq!(cached.headers()[ETAG], etag);
+        assert_eq!(cached.headers()[CACHE_CONTROL], "no-store");
+        assert!(cached.bytes().await.unwrap().is_empty());
+    }
+    for (range, start, end) in [
+        ("bytes=0-0", 0, 1),
+        ("bytes=4-11", 4, 12),
+        ("bytes=5-", 5, bytes.len()),
+        ("bytes=-4", bytes.len() - 4, bytes.len()),
+        ("bytes=13-9999", 13, bytes.len()),
+    ] {
+        let partial = get()
+            .header("Accept-Encoding", "gzip")
+            .header("Range", range)
+            .header("If-Range", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), 206);
+        assert_eq!(
+            partial.headers()["content-range"],
+            format!("bytes {start}-{}/{}", end - 1, bytes.len())
+        );
+        assert_eq!(partial.content_length(), Some((end - start) as u64));
+        assert!(!partial.headers().contains_key("content-encoding"));
+        assert_eq!(partial.bytes().await.unwrap().as_ref(), &bytes[start..end]);
+    }
+    for range in ["bytes=9000-", "bytes=-0"] {
+        let invalid = get().header("Range", range).send().await.unwrap();
+        assert_eq!(invalid.status(), 416);
+        assert_eq!(
+            invalid.headers()["content-range"],
+            format!("bytes */{limit}")
+        );
+    }
+    for (key, value) in [
+        ("If-Range", "\"elsewhere\""),
+        ("Range", "bytes=0-2,8-9"),
+        ("Range", "pages=1-2"),
+    ] {
+        let mut req = get();
+        if key == "If-Range" {
+            req = req.header("Range", "bytes=0-1");
+        }
+        let full = req.header(key, value).send().await.unwrap();
+        assert_eq!(full.status(), 200);
+        assert_eq!(full.bytes().await.unwrap().as_ref(), bytes);
+    }
+    assert_eq!(
+        client
+            .get(format!("{root}/assets/{digest}"))
+            .header("If-None-Match", &etag)
+            .header("Range", "bytes=0-1")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
     );
     server.close().await.unwrap();
     store.close().await;

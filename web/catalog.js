@@ -124,11 +124,55 @@ function keyFacts(sheet) {
   return details;
 }
 
-async function bytes(ui, attachment) {
+// Fetch returns decoded bytes even when Content-Length is the compressed
+// size. Bound the stream by the verified catalog size before hashing it.
+export async function readAttachment(response, { file, onProgress }) {
+  const length = Number(
+    response.headers.get("X-Shop-File-Size") ??
+      response.headers.get("Content-Length"),
+  );
+  if (
+    response.status !== 200 ||
+    !response.body ||
+    !Number.isSafeInteger(length) ||
+    length !== file.bytes ||
+    length < 1 ||
+    length > 64 * 1024 * 1024
+  ) {
+    await response.body?.cancel();
+    throw new Error("Unexpected file size.");
+  }
+  const data = new Uint8Array(length);
+  let offset = 0;
+  let percent = 0;
+  const reader = response.body.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value.byteLength > length - offset) {
+        await reader.cancel();
+        throw new Error("Unexpected file size.");
+      }
+      data.set(value, offset);
+      offset += value.byteLength;
+      const next = Math.floor((offset * 100) / length);
+      if (next !== percent) onProgress?.(next);
+      percent = next;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  if (offset !== length) throw new Error("Incomplete file.");
+  return data;
+}
+
+async function bytes(ui, attachment, onProgress) {
   const { file } = attachment;
   if (!/^[0-9a-f]{64}$/.test(file.sha256)) throw new Error("Invalid file ID");
   const data = await ui.request("assets/" + file.sha256, {
     file,
+    onProgress,
     signal: ui.signal,
   });
   const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
@@ -170,9 +214,12 @@ function downloads(parent, files, ui) {
           return;
         }
         setButtonBusy(save, true);
-        meta.textContent = "Verifying…";
+        meta.textContent = "Downloading…";
         try {
-          const data = await bytes(ui, a);
+          const data = await bytes(ui, a, (percent) => {
+            meta.textContent =
+              percent === 100 ? "Verifying…" : "Downloading · " + percent + "%";
+          });
           if (ui.signal.aborted || !row.isConnected) return;
           const url = URL.createObjectURL(
             new Blob([data], { type: "application/octet-stream" }),

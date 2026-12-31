@@ -21,7 +21,12 @@ import {
   slotsFor,
 } from "./assembly.js";
 import { indexParts, searchCatalog } from "./search.js";
-import { mountCatalog, sameProduct, fitReason } from "./catalog.js";
+import {
+  mountCatalog,
+  sameProduct,
+  fitReason,
+  readAttachment,
+} from "./catalog.js";
 import {
   displayFleet,
   equipmentCard,
@@ -678,14 +683,7 @@ class ShopPanel extends HTMLElement {
         await this.#accessDenied(error, init.method !== "GET");
       throw error;
     }
-    if (options.file) {
-      if (
-        Number(response.headers.get("Content-Length")) !== options.file.bytes ||
-        options.file.bytes > 64 * 1024 * 1024
-      )
-        throw new Error("Unexpected file size.");
-      return response.arrayBuffer();
-    }
+    if (options.file) return readAttachment(response, options);
     return response.json();
   }
 

@@ -1101,6 +1101,30 @@ async fn catalog_roundtrip_and_offline_inspection_never_overwrite_downloads() {
         "fixture"
     );
     assert_eq!(invoke(&url, &["catalog", "changes"], b"")["next_cursor"], 1);
+    let raw = reqwest::Client::builder().no_gzip().build().unwrap();
+    let sheet_url = format!("{url}/v1/products/fixture/catalog");
+    let sheet_read = |encoding: &str| {
+        raw.get(&sheet_url)
+            .bearer_auth(READ)
+            .header("Accept-Encoding", encoding)
+    };
+    let plain = sheet_read("gzip;q=0, identity").send().await.unwrap();
+    assert!(!plain.headers().contains_key("content-encoding"));
+    let zipped = sheet_read("gzip").send().await.unwrap();
+    assert_eq!(
+        zipped
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    assert!(
+        zipped.headers()["vary"]
+            .to_str()
+            .unwrap()
+            .eq_ignore_ascii_case("accept-encoding")
+    );
+    assert!(zipped.bytes().await.unwrap().len() < plain.bytes().await.unwrap().len());
     let out = dir.path().join("saved.step");
     let download = || {
         run(

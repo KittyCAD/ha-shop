@@ -42,6 +42,23 @@ _ROUTES = (
 )
 
 
+def _gzip(request: web.Request, response: web.StreamResponse, size: int) -> None:
+    """Require explicit gzip support. aiohttp's default also matches gzip;q=0."""
+    response.headers["Vary"] = "Accept-Encoding"
+    if size < 512:
+        return
+    for field in request.headers.getall("Accept-Encoding", []):
+        for coding in field.split(","):
+            match = re.fullmatch(
+                r"gzip(?:\s*;\s*q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?",
+                coding.strip(),
+                re.IGNORECASE,
+            )
+            if match and (match[1] is None or float(match[1]) > 0):
+                response.enable_compression(force=web.ContentCoding.gzip)
+                return
+
+
 async def _asset(
     client: ShopClient, request: web.Request, digest: str, principal: str
 ) -> web.StreamResponse:
@@ -68,19 +85,37 @@ async def _asset(
             principal,
             data=request.content.iter_chunked(65536) if write else None,
             size=size,
+            byte_range=",".join(request.headers.getall("Range", [])) or None,
+            if_range=",".join(request.headers.getall("If-Range", [])) or None,
+            if_none_match=",".join(request.headers.getall("If-None-Match", [])) or None,
         ) as upstream:
-            if write or upstream.status != 200:
+            if write or upstream.status not in {200, 206, 304, 416}:
                 return web.Response(
                     body=await read_bounded(upstream.content, 16384),
                     status=upstream.status,
                     content_type="application/json",
                     headers=headers,
                 )
+            if "ETag" in upstream.headers:
+                headers["ETag"] = upstream.headers["ETag"]
+            if upstream.headers.get("Accept-Ranges") == "bytes":
+                headers["Accept-Ranges"] = "bytes"
+            if upstream.status in {206, 416}:
+                headers["Content-Range"] = upstream.headers["Content-Range"]
+            if upstream.status in {304, 416}:
+                headers["Vary"] = "Accept-Encoding"
+                return web.Response(status=upstream.status, headers=headers)
             headers["Content-Disposition"] = f'attachment; filename="{digest}"'
             headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
-            result = web.StreamResponse(headers=headers)
+            result = web.StreamResponse(status=upstream.status, headers=headers)
             result.content_type = "application/octet-stream"
             result.content_length = upstream.content_length
+            if upstream.status == 200:
+                result.headers["X-Shop-File-Size"] = str(upstream.content_length)
+            if upstream.status == 200 and "Range" not in request.headers:
+                _gzip(request, result, upstream.content_length or 0)
+                if result.compression and "ETag" in headers:
+                    result.headers["ETag"] = "W/" + headers["ETag"]
             await result.prepare(request)
             async for chunk in upstream.content.iter_chunked(65536):
                 await result.write(chunk)
@@ -177,11 +212,15 @@ class ShopView(HomeAssistantView):
             and not path.endswith("/catalog")
         ):
             self._hass.async_create_task(coordinator.async_request_refresh())
-        return web.Response(
+        response = web.Response(
             body=result.data,
             content_type="application/json",
             status=result.status,
             headers=headers,
+            zlib_executor_size=8192,
         )
+        if not write and result.status == 200:
+            _gzip(request, response, len(result.data))
+        return response
 
     get = post = put = _request

@@ -2082,7 +2082,7 @@
   "info": {
     "description": "Private shop inventory. Send a bearer token. Mutations require Idempotency-Key. Item mutations also require the quoted revision in If-Match. Preview Ramp intake before applying.",
     "title": "Shop inventory",
-    "version": "0.5.1"
+    "version": "0.5.2"
   },
   "openapi": "3.0.3",
   "paths": {
@@ -2144,6 +2144,30 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Saved file ETag. A match returns 304 after authorization and file verification.",
+            "in": "header",
+            "name": "If-None-Match",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "One byte range of the original file, for example bytes=0-65535.",
+            "in": "header",
+            "name": "Range",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Strong ETag for resuming. A mismatch returns the entire file.",
+            "in": "header",
+            "name": "If-Range",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -2156,7 +2180,76 @@
                 }
               }
             },
-            "description": "Verified private file"
+            "description": "Verified private file",
+            "headers": {
+              "Accept-Ranges": {
+                "schema": {
+                  "enum": [
+                    "bytes"
+                  ],
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "Quoted file SHA-256, weak on encoded transfers.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Shop-File-Size": {
+                "description": "Decoded bytes, independent of transfer encoding.",
+                "schema": {
+                  "maximum": 67108864,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "206": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Unencoded byte range",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "ETag": {
+                "description": "Quoted file SHA-256, weak on encoded transfers.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Verified file unchanged",
+            "headers": {
+              "ETag": {
+                "description": "Quoted file SHA-256, weak on encoded transfers.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "416": {
+            "description": "Range outside the file",
+            "headers": {
+              "Content-Range": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
