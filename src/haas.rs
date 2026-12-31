@@ -10,6 +10,7 @@ use anyhow::{Context as _, Result, ensure};
 use reqwest::{Client, Url};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::RwLock;
 
 use crate::{
@@ -26,44 +27,19 @@ fn observation_time(raw: &str) -> Option<SystemTime> {
     let utc = raw
         .strip_suffix('Z')
         .or_else(|| raw.strip_suffix("+00:00"))?;
-    fn digits(value: &str) -> Option<u64> {
-        if !value.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        value.parse().ok()
-    }
-    fn fields(value: &str, separator: char, first: usize) -> Option<(u64, u64, u64)> {
-        let (a, rest) = value.split_once(separator)?;
-        let (b, c) = rest.split_once(separator)?;
-        if a.len() != first || b.len() != 2 || c.len() != 2 {
-            return None;
-        }
-        Some((digits(a)?, digits(b)?, digits(c)?))
-    }
-    let (date, clock) = utc.split_once('T')?;
-    let (whole, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
-    if !(1..=9).contains(&fraction.len()) {
+    // Don't accept another separator, normalize leap seconds, or silently
+    // truncate a timestamp more precise than a nanosecond.
+    if utc.as_bytes().get(10) != Some(&b'T')
+        || utc.as_bytes().get(17..19) == Some(b"60")
+        || utc
+            .split_once('.')
+            .is_some_and(|(_, digits)| digits.len() > 9)
+    {
         return None;
     }
-    let (year, month, day) = fields(date, '-', 4)?;
-    let month = month as usize;
-    let (hour, minute, second) = fields(whole, ':', 2)?;
-    if year < 1970 || !(1..=12).contains(&month) || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    let leaps = |y: u64| y / 4 - y / 100 + y / 400;
-    let february = 28 + leaps(year) - leaps(year - 1);
-    let lengths = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if day == 0 || day > lengths[month - 1] {
-        return None;
-    }
-    let days = (year - 1970) * 365 + leaps(year - 1) - leaps(1969)
-        + lengths[..month - 1].iter().sum::<u64>()
-        + day
-        - 1;
-    let nanos = digits(fraction)? * 10_u64.pow(9 - fraction.len() as u32);
-    let seconds = ((days * 24 + hour) * 60 + minute) * 60 + second;
-    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, nanos as u32))
+    let seen = OffsetDateTime::parse(raw, &Rfc3339).ok()?;
+    let seconds = u64::try_from(seen.unix_timestamp()).ok()?;
+    SystemTime::UNIX_EPOCH.checked_add(Duration::new(seconds, seen.nanosecond()))
 }
 
 // Only deserialize the fields we use. Do not relay machine serial numbers,
@@ -530,6 +506,7 @@ mod tests {
     fn observation_time_is_strictly_utc() {
         for (timestamp, epoch_millis) in [
             ("1970-01-01T00:00:00Z", 0),
+            ("1970-01-01T00:00:00.1+00:00", 100),
             ("2000-02-29T12:34:56.789Z", 951827696789),
             ("2024-01-01T00:00:00.123000+00:00", 1704067200123),
         ] {
@@ -538,7 +515,18 @@ mod tests {
                 Some(SystemTime::UNIX_EPOCH + Duration::from_millis(epoch_millis))
             );
         }
+        assert_eq!(
+            observation_time("1970-01-01T00:00:00.000000001Z"),
+            Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(1))
+        );
         for invalid in [
+            "1969-12-31T23:59:59.999Z",
+            "2024-01-01 00:00:00Z",
+            "2024-01-01t00:00:00Z",
+            "2024-01-01T00:00:00z",
+            "2024-01-01T00:00:00-00:00",
+            "2024-01-01T23:59:60.125Z",
+            "2016-12-31T23:59:60Z",
             "2099-02-29T01:00:00Z",
             "2100-02-29T01:00:00Z",
             "2024-01-01T00:00:00",

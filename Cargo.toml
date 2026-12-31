@@ -26,6 +26,7 @@ slog = "2"
 sqlx = { version = "0.9", git = "https://github.com/transact-rs/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 subtle = "2"
 thiserror = "2"
+time = { version = "0.3", features = ["parsing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["serde", "v7"] }
 
@@ -35,3 +36,4 @@ ha-app-ui = { git = "https://github.com/jessfraz/ha-app-kit", tag = "v0.1.27" }
 [dev-dependencies]
 ha-app-kit-ha = { git = "https://github.com/jessfraz/ha-app-kit", tag = "v0.1.27" }
 tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
