@@ -518,19 +518,28 @@ export class FusionPanel {
   reviewRows(components) {
     return components
       .map((m) => {
-        const c = m.component,
-          n = this.used.get(m.id)?.length ?? 0;
+        const c = m.component;
+        const uses = this.used.get(m.id) ?? [];
+        const n = uses.length;
+        // Two definitions can have the same order code and gauge. Show
+        // where each one is used so the rows don't look like duplicates.
+        const context = kitMatch(m)
+          ? uses.map(({ s, setup }) => join(title(s), setup.name))
+          : [];
         const preview = previewFrame();
         const card = equipmentCard(
           this.nav,
           this.page + "/match/" + m.id,
           "match-" + m.id,
           modelName(m),
-          join(
-            kitMatch(m) ? size(c) : join(c.vendor, c.part_number),
-            c.role === "holder" ? "Holder" : "Cutter",
-            count(n, "setup"),
-          ),
+          kitMatch(m)
+            ? join(size(c), context[0], n > 1 && "+ " + count(n - 1, "setup"))
+            : join(
+                c.vendor,
+                c.part_number,
+                c.role === "holder" ? "Holder" : "Cutter",
+                count(n, "setup"),
+              ),
           preview,
         );
         const state = element("span", "kit-row-status");
@@ -544,7 +553,7 @@ export class FusionPanel {
           kit: kitMatch(m),
           kitCode: kitMatch(m) ? c.part_number.trim().toLowerCase() : null,
           [c.role]: true,
-          text: words(matchText(m)),
+          text: words(join(matchText(m), context.join(" "))),
         };
       })
       .sort(
