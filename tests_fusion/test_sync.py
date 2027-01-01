@@ -1,5 +1,6 @@
 """Fusion is not present on CI. Exercise the local-only library boundary."""
 
+import hashlib
 import json
 import sys
 from dataclasses import dataclass
@@ -231,6 +232,17 @@ def test_fusion_command_checks_number_before_importing_and_handles_breakage(
 ) -> None:
     directory = tmp_path / ".config/ha-shop/fusion"
     directory.mkdir(parents=True)
+    definition = json.dumps(
+        {
+            "data": [
+                {
+                    "type": "drill",
+                    "holder": {"type": "holder", "product-id": "H"},
+                    "post-process": {"number": 4},
+                }
+            ]
+        }
+    )
     (directory / "bindings.json").write_text(
         json.dumps(
             {
@@ -241,12 +253,13 @@ def test_fusion_command_checks_number_before_importing_and_handles_breakage(
                         "holder": "chuck",
                         "slot": "T4",
                         "export": "approved",
+                        "sha256": hashlib.sha256(definition.encode()).hexdigest(),
                     }
                 ],
             }
         )
     )
-    (directory / "approved.json").write_text('{"tools":[{"number":4}]}')
+    (directory / "approved.json").write_bytes(definition.encode())
     rows = {
         "status": "current",
         "machine": {

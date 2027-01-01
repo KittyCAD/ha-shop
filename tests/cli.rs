@@ -1152,3 +1152,98 @@ async fn catalog_roundtrip_and_offline_inspection_never_overwrite_downloads() {
     );
     server.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fusion_scan_cli_replays_and_reviews_whole_products() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = store(&dir).await;
+    let ctx = Context::new(db)
+        .with_token(OP, Access::Operator)
+        .unwrap()
+        .with_token(READ, Access::Reader)
+        .unwrap();
+    let server = api::start("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let url = format!("http://{}", server.local_addr());
+    for (id, kind) in [("D6", "drill"), ("H1", "holder")] {
+        invoke(
+            &url,
+            &[
+                "add",
+                "--id",
+                id,
+                "--name",
+                "Sample product",
+                "--kind",
+                kind,
+                "--part-number",
+                id,
+                "--manufacturer",
+                "Acme",
+            ],
+            b"",
+        );
+    }
+    let before = invoke(&url, &["list"], b"");
+    let mut file: Value = serde_json::from_str(include_str!("support/example-cam.json")).unwrap();
+    let mut input = format!("{file}\r\n");
+    file["file_id"] = json!("second");
+    file["version_id"] = json!("second:version");
+    input.push_str(&file.to_string());
+    let args = ["fusion", "import"];
+    assert!(
+        !run(
+            cli()
+                .env("SHOP_URL", &url)
+                .env("SHOP_TOKEN", READ)
+                .args(args),
+            input.as_bytes()
+        )
+        .status
+        .success()
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            invoke(&url, &args, input.as_bytes()),
+            json!({"documents":2,"setups":2,"operations":4})
+        );
+    }
+    let idx = invoke(&url, &["fusion", "list"], b"");
+    assert_eq!(idx["documents"].as_array().unwrap().len(), 2);
+    let id = idx["documents"][0]["summary"]["id"].as_str().unwrap();
+    let review = invoke(&url, &["fusion", "review"], b"");
+    assert_eq!(review.as_array().unwrap().len(), 1);
+    let key = review[0]["id"].as_str().unwrap();
+    let args = [
+        "fusion",
+        "match",
+        key,
+        "H1",
+        "--key",
+        "yes",
+        "--revision",
+        "0",
+    ];
+    assert_eq!(invoke(&url, &args, b"")["revision"], 1);
+    assert_eq!(invoke(&url, &args, b"")["revision"], 1);
+    let detail = invoke(&url, &["fusion", "show", id, "--version", "1"], b"");
+    assert_eq!(detail["matches"][1]["product"]["id"], "H1");
+    assert_eq!(
+        invoke(&url, &["fusion", "unmatch", key], b"")["revision"],
+        2
+    );
+    assert_eq!(invoke(&url, &["fusion", "review"], b""), json!([]));
+    assert_eq!(invoke(&url, &["fusion", "reset", key], b"")["revision"], 3);
+    assert_eq!(invoke(&url, &["fusion", "review"], b"")[0]["id"], key);
+    assert_eq!(invoke(&url, &["list"], b""), before);
+    let bad = run(
+        cli()
+            .env("SHOP_URL", &url)
+            .env("SHOP_TOKEN", OP)
+            .args(["fusion", "import"]),
+        b"{\"bad\":\"redacted-sample\"}\n",
+    );
+    assert!(!bad.status.success());
+    let error = String::from_utf8_lossy(&bad.stderr);
+    assert!(error.contains("line 1") && !error.contains("redacted-sample"));
+    server.close().await.unwrap();
+}

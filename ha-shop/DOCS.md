@@ -141,3 +141,12 @@ writes to a machine or places a purchase order.
 
 For bulk receipts, use [reviewed Ramp intake](../docs/ramp.md). For other
 sources, use manual entry or the [API](../openapi/api.json).
+
+## Saved Fusion setups
+
+Install the [Fusion Desktop add-in](../fusion/) and run **Scan setups for Shop**
+in the intended hub. An operator can choose **Shop → Setups → Import scan**
+or use `ha-shop --transport home-assistant fusion import --input FILE`.
+Imports are visible to Shop readers. Keep scan files private. **Review matches**
+lists each cutter and holder once across designs. A match is not a machine
+pairing, stock reservation or approval to run a toolpath.

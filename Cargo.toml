@@ -1,6 +1,6 @@
 [package]
 name = "ha-shop"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 description = "Shop inventory for Home Assistant and CAM"
@@ -22,7 +22,7 @@ reqwest = { version = "0.12", default-features = false, features = ["gzip", "jso
 schemars = { version = "0.8", features = ["uuid1"] }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.11"
 slog = "2"
 # Temporary upstream pin until a registry release permits the SQLite advisory fix.

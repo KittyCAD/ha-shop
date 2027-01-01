@@ -1,6 +1,6 @@
 [project]
 name = "ha-shop-home-assistant"
-version = "0.5.2"
+version = "0.6.0"
 description = "Home Assistant adapter for the Shop inventory service"
 requires-python = ">=3.14.2"
 license = "MIT"
@@ -38,3 +38,15 @@ select = ["E", "F", "I", "UP", "B", "ASYNC", "ANN"]
 
 [tool.uv]
 package = false
+
+# Autodesk supplies adsk only inside Fusion Desktop. Keep checking the rest
+# of the bridge in CI, and use the real SDK when available on a workstation.
+[[tool.ty.overrides]]
+include = [
+  "fusion/ShopSync/ShopSync.py",
+  "fusion/ShopSync/reader.py",
+  "fusion/ShopSync/scan_command.py",
+  "fusion/ShopSync/transfer.py",
+]
+[tool.ty.overrides.rules]
+import-not-found = "ignore"

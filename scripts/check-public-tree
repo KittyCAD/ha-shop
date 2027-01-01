@@ -73,6 +73,7 @@ FORBIDDEN_SUFFIXES = {
     ".pcapng",
     ".csv",
     ".jsonl",
+    ".ndjson",
     ".token",
 }
 PATTERNS = {
@@ -111,6 +112,7 @@ def inspect(path: str, data: bytes) -> set[str]:
     if (
         name in FORBIDDEN_NAMES
         or Path(path).match("managed-*.json")
+        or Path(path).match("shop-setups*.json")
         or any(name.endswith(suffix) for suffix in FORBIDDEN_SUFFIXES)
     ):
         categories.add("private or runtime file")

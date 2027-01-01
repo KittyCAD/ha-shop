@@ -43,7 +43,10 @@ credentials in Home Assistant.
   pieces. Missing quantities still appear under **Needs count**.
   On repeat scans, `ha-shop ramp scan --new-only` checks saved sources and
   leaves changed or ambiguous receipts for [review](docs/ramp.md#repeat-scans).
-- The optional [Fusion add-in](fusion/) syncs verified stock or paired assemblies
+- **Setups** reads saved designs from the [Fusion add-in](fusion/). Search
+  operations, check toolpath status and match each cutter or holder once.
+  A saved setup never changes stock or what the machine reports.
+- Separately, the add-in syncs verified stock or paired assemblies
   into its own local tool library. It uses reviewed Fusion definitions, not
   guessed geometry, and never changes an open document.
 
@@ -62,6 +65,8 @@ ha-shop list --manufacturer 'LANG Technik'
 ha-shop catalog fit --stock-mm 50
 ha-shop catalog fit --drill-mm 6 --depth-mm 12 --json
 ha-shop machines
+ha-shop fusion list
+ha-shop fusion review --json
 # Example: Haas Stats reports tool 4 on mill-1.
 ha-shop add --id bit-6 --name '6 mm stub drill' --kind drill --quantity 4 --location 'A2'
 # Move one of the four to the mill. If known, pass --slot T04 on install instead.

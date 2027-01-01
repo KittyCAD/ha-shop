@@ -1,0 +1,124 @@
+{
+  "schema": 1,
+  "hub_id": "demo-hub",
+  "project_id": "test-project",
+  "project": "Bench fixtures",
+  "file_id": "demo:design",
+  "name": "Latch plate",
+  "version_id": "demo:design?version=1",
+  "version": 1,
+  "outdated_references": false,
+  "setups": [
+    {
+      "id": 1,
+      "name": "Top face",
+      "kind": "milling",
+      "machine": "Example mill",
+      "stock_mode": "fixed_box",
+      "material": "Aluminum",
+      "fixtures": [
+        "Soft jaws"
+      ],
+      "wcs_cm": [
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "operations": [
+        {
+          "id": 10,
+          "name": "Drill bolt circle",
+          "strategy": "drill",
+          "has_toolpath": true,
+          "valid": true,
+          "suppressed": false,
+          "generating": false,
+          "warning": false,
+          "error": false,
+          "cutter": 0,
+          "holder": 1,
+          "number": 4,
+          "length_offset": 4,
+          "diameter_offset": 14,
+          "preset": "Aluminum",
+          "spindle_rpm": 3200,
+          "feed_mm_min": 480,
+          "assembly_gauge_mm": 96
+        },
+        {
+          "id": 11,
+          "name": "Drill hinge holes",
+          "strategy": "drill",
+          "has_toolpath": true,
+          "valid": false,
+          "suppressed": false,
+          "generating": false,
+          "warning": true,
+          "error": false,
+          "cutter": 0,
+          "holder": 1,
+          "number": 4,
+          "length_offset": 4,
+          "diameter_offset": 14,
+          "preset": "Aluminum",
+          "spindle_rpm": 3200,
+          "feed_mm_min": 480,
+          "assembly_gauge_mm": 96
+        }
+      ]
+    }
+  ],
+  "components": [
+    {
+      "role": "cutter",
+      "name": "6 mm stub drill",
+      "kind": "drill",
+      "vendor": "Acme",
+      "part_number": "D6",
+      "guid": "demo-drill",
+      "shape": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "diameter_mm": 6,
+      "shank_mm": 6,
+      "length_mm": 64,
+      "flutes": 2
+    },
+    {
+      "role": "holder",
+      "name": "Short collet chuck",
+      "kind": "holder",
+      "vendor": null,
+      "part_number": "H1",
+      "guid": "demo-holder",
+      "shape": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "diameter_mm": null,
+      "shank_mm": null,
+      "length_mm": 64,
+      "flutes": null
+    }
+  ],
+  "programs": [
+    {
+      "id": 3,
+      "name": "Top holes",
+      "post": "Example post",
+      "operations": [
+        11,
+        10,
+        10
+      ]
+    }
+  ]
+}

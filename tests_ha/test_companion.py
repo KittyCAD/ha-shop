@@ -760,3 +760,63 @@ async def test_catalog_streaming_uses_real_roles_and_separate_revision(
     assert process.returncode == 0
     assert json.loads(stdout) == descriptor
     assert await asyncio.to_thread(model.read_bytes) == payload
+
+
+async def test_fusion_reader_and_operator_do_not_change_inventory(
+    hass: HomeAssistant,
+    entry: ShopEntry,
+    hass_client: ClientSessionGenerator,
+    local_auth: AuthProvider,
+) -> None:
+    user, token = await identity(hass, GROUP_ID_USER)
+    _, read = await identity(hass, GROUP_ID_READ_ONLY)
+    operator = await hass_client(token)
+    reader = await hass_client(read)
+    anonymous = await hass_client(None)
+    job = json.loads(
+        (Path(__file__).parents[1] / "tests/support/example-cam.json").read_text()
+    )
+    route = f"{PREFIX}/fusion/documents"
+    assert (await anonymous.get(route)).status == 401
+    assert (await reader.post(route, json=job)).status == 403
+    assert (await operator.post(route, json=job)).status == 400
+    assert (await operator.get(route + "?url=other")).status == 400
+    created = await operator.post(
+        f"{PREFIX}/inventory", json=DRILL, headers={"Idempotency-Key": "drill"}
+    )
+    product = (await created.json())["product"]
+    before = await (await reader.get(f"{PREFIX}/inventory")).json()
+    headers = {"Idempotency-Key": "scan"}
+    for _ in range(2):
+        saved = await operator.post(route, json=job, headers=headers)
+        assert saved.status == 200, await saved.text()
+    response = await reader.get(route)
+    assert response.headers["Cache-Control"] == "no-store"
+    index = await response.json()
+    (card,) = index["documents"]
+    assert card["actor"] == "ha:" + hashlib.sha256(user.id.encode()).hexdigest()
+    detail = f"{route}/{card['summary']['id']}"
+    assert (await reader.get(detail + "?version=1&version=2")).status == 400
+    saved_doc = await (await reader.get(detail + "?version=1")).json()
+    assert saved_doc["document"]["programs"] == job["programs"]
+    part = saved_doc["matches"][0]
+    match = f"{PREFIX}/fusion/components/{part['id']}/match"
+    choice = {
+        "action": "link",
+        "product": {
+            k: product[k] for k in ("id", "kind", "name", "part_number", "manufacturer")
+        },
+    }
+    assert (await reader.put(match, json=choice)).status == 403
+    assert (await operator.put(match, json=choice, headers=headers)).status == 428
+    headers = {"If-Match": '"0"', "Idempotency-Key": "choose"}
+    for _ in range(2):
+        decision = await operator.put(match, json=choice, headers=headers)
+        assert decision.status == 200, await decision.text()
+        assert (await decision.json())["revision"] == 1
+    headers["Idempotency-Key"] = "stale"
+    assert (await operator.put(match, json=choice, headers=headers)).status == 412
+    response = await reader.get(detail)
+    assert (await response.json())["matches"][0]["state"] == "confirmed"
+    assert (await (await reader.get(f"{PREFIX}/inventory")).json()) == before
+    assert (await reader.get(f"{PREFIX}/fusion/private")).status == 404

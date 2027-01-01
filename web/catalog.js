@@ -24,9 +24,9 @@ const origins = {
 export function sameProduct(expected, actual) {
   return Boolean(
     expected &&
-      ["id", "name", "kind", "manufacturer", "part_number"].every(
-        (k) => (actual[k] ?? null) === expected[k],
-      ),
+    ["id", "name", "kind", "manufacturer", "part_number"].every(
+      (k) => (actual[k] ?? null) === expected[k],
+    ),
   );
 }
 
@@ -118,7 +118,9 @@ function keyFacts(sheet) {
     const sizes = [...shanks].sort((a, b) => a - b);
     details.push([
       "Accepts",
-      "Ø" + sizes.join(", ") + (sizes.length === 1 ? " mm shank" : " mm shanks"),
+      "Ø" +
+        sizes.join(", ") +
+        (sizes.length === 1 ? " mm shank" : " mm shanks"),
     ]);
   }
   return details;
@@ -167,6 +169,11 @@ export async function readAttachment(response, { file, onProgress }) {
   return data;
 }
 
+export async function sha256(data) {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  return Array.from(hash, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 async function bytes(ui, attachment, onProgress) {
   const { file } = attachment;
   if (!/^[0-9a-f]{64}$/.test(file.sha256)) throw new Error("Invalid file ID");
@@ -175,10 +182,7 @@ async function bytes(ui, attachment, onProgress) {
     onProgress,
     signal: ui.signal,
   });
-  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
-  const actual = Array.from(hash, (b) => b.toString(16).padStart(2, "0")).join(
-    "",
-  );
+  const actual = await sha256(data);
   if (actual !== file.sha256 || data.byteLength !== file.bytes)
     throw new Error("File verification failed");
   ui.signal.throwIfAborted();

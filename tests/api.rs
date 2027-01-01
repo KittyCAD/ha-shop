@@ -43,6 +43,7 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
         "/assets/shop.js",
         "/assets/assembly.js",
         "/assets/catalog.js",
+        "/assets/fusion.js",
         "/assets/machines.js",
         "/assets/search.js",
         "/assets/kit.js",
@@ -58,6 +59,8 @@ async fn roles_preconditions_content_boundaries_and_visibility() {
     }
     for path in [
         "inventory",
+        "fusion/documents",
+        "fusion/documents/example",
         "summary",
         "system",
         "products/example",

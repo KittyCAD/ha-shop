@@ -692,6 +692,15 @@ async fn query_plans_on_representative_inventory() {
           INSERT INTO catalog_revisions(product_id,revision,actor,sheet)
           SELECT p.id,n,'test',json_object('product',json(p.spec),'profile',json('{}')) FROM products p, versions;
         INSERT INTO catalog_blobs SELECT printf('%064x',rowid),1024,'pdf' FROM products;
+        WITH RECURSIVE versions(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM versions WHERE n<4)
+          INSERT INTO fusion_documents(document,version,version_id,actor,summary,body)
+          SELECT p.id,n,'version-'||n,'test','{}',p.spec FROM products p,versions;
+        INSERT INTO fusion_heads SELECT document,sequence FROM fusion_documents WHERE version=4;
+        WITH RECURSIVE parts(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM parts WHERE n<12)
+          INSERT INTO fusion_uses SELECT sequence,'c'||((sequence+n)%500),'{}' FROM fusion_heads,parts;
+        WITH RECURSIVE revisions(n) AS(VALUES(1) UNION ALL SELECT n+1 FROM revisions WHERE n<5)
+          INSERT INTO fusion_decisions(component,revision,actor,choice)
+          SELECT 'c'||(p.rowid-1),n,'test','{}' FROM products p,revisions WHERE p.rowid<=500;
         COMMIT;
         ANALYZE;").execute(&mut *db).await.unwrap();
     let rows = sqlx::query(catalog::PROFILES)
@@ -764,6 +773,27 @@ async fn query_plans_on_representative_inventory() {
         ("catalog startup", catalog::PUBLISHED, "SCAN catalog_blobs"),
         ("publish catalog", catalog::PUBLISH, ""),
         ("store file", catalog::REMEMBER, ""),
+        ("CAM head", fusion::HEAD, "PRIMARY KEY"),
+        (
+            "CAM saved",
+            fusion::VERSION,
+            "sqlite_autoindex_fusion_documents",
+        ),
+        (
+            "CAM version ID",
+            fusion::KNOWN,
+            "sqlite_autoindex_fusion_documents",
+        ),
+        ("CAM save", fusion::SAVE, ""),
+        ("CAM advance", fusion::ADVANCE, ""),
+        ("CAM remove", fusion::REMOVE, "PRIMARY KEY"),
+        ("CAM add", fusion::ADD, ""),
+        ("CAM index", fusion::DOCUMENTS, "INTEGER PRIMARY KEY"),
+        ("CAM components", fusion::SAMPLES, "fusion_by_component"),
+        ("CAM current part", fusion::SAMPLE, "fusion_by_component"),
+        ("CAM reviews", fusion::DECISIONS, "PRIMARY KEY"),
+        ("CAM decision", fusion::RECORD, ""),
+        ("CAM products", fusion::PRODUCTS, "product_stock"),
     ] {
         let mut statement = QueryBuilder::<Sqlite>::new("EXPLAIN QUERY PLAN ");
         statement.push(sql);
@@ -1223,3 +1253,4 @@ async fn a_new_live_type_must_be_checked_against_an_offline_pairing() {
     );
 }
 mod catalog_cases;
+mod fusion_cases;

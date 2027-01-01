@@ -68,6 +68,7 @@ def main() -> None:
                 "kit.css": ui_dir / "style.css",
                 "assembly.js": root / "web/assembly.js",
                 "catalog.js": root / "web/catalog.js",
+                "fusion.js": root / "web/fusion.js",
                 "machines.js": root / "web/machines.js",
                 "search.js": root / "web/search.js",
                 "shop.js": root / "web/shop.js",

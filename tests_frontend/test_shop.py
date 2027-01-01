@@ -1812,3 +1812,105 @@ async def test_catalog_denial_clears_the_open_item(page: Page) -> None:
     await expect(page.get_by_role("dialog")).to_be_hidden()
     await expect(page.locator("[data-item]")).to_have_count(0)
     await expect(page.locator("#problem")).to_contain_text("permission")
+
+
+def setup_scan() -> bytes:
+    job = json.loads(Path("tests/support/example-cam.json").read_bytes())
+    cutter, holder = job["components"]
+    cutter.update(vendor="Example Tools", part_number="DR-06")
+    holder["part_number"] = "H-120"
+    return json.dumps(job).encode() + b"\n"
+
+
+@pytest.mark.parametrize("width", [320, 390, 1280])
+async def test_saved_setups_match_once_without_moving_stock(
+    page: Page, service: str, width: int
+) -> None:
+    await page.set_viewport_size({"width": width, "height": 844})
+    await embedded_panel(page)
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as client:
+        before = await (await client.get("/v1/inventory")).json()
+        await page.get_by_role("link", name="Setups", exact=True).click()
+        await expect(page.get_by_text("No saved setups")).to_be_visible()
+        panel = page.locator("#setups")
+        dialog = page.get_by_role("dialog")
+        for _ in range(2):
+            await panel.get_by_role("button", name="Import scan").click()
+            apply = dialog.get_by_role("button", name="Import scan")
+            file = dialog.get_by_label("Scan file")
+            await file.set_input_files(
+                {"name": "bad.jsonl", "mimeType": "text/plain", "buffer": b"{bad"}
+            )
+            await expect(dialog.get_by_role("alert")).to_contain_text("Choose a .jsonl")
+            await expect(apply).to_be_disabled()
+            await file.set_input_files(
+                {"name": "demo.jsonl", "mimeType": "text/plain", "buffer": setup_scan()}
+            )
+            await expect(dialog).to_contain_text("1 design · 1 setup · 2 operations")
+            await apply.click()
+            await expect(dialog).not_to_be_visible()
+            await expect(panel.get_by_role("link", name="Latch plate")).to_have_count(1)
+        await expect(
+            panel.get_by_role("link", name="Review matches (1)")
+        ).to_be_visible()
+        await panel.get_by_role("searchbox").fill("DR06")
+        await panel.get_by_role("link", name="Latch plate").click()
+        await expect(page.locator("#notice")).to_be_empty()
+        await expect(panel.get_by_text("Invalid path", exact=True)).to_be_visible()
+        await expect(panel.get_by_text("Match holder", exact=True)).to_have_count(2)
+        await panel.get_by_role("button", name="Check paths").click()
+        await expect(panel.locator("summary.equipment-card")).to_have_count(1)
+        await panel.get_by_role("button", name="All", exact=False).first.click()
+        await panel.locator("#operation-10").press("Enter")
+        match = panel.locator("#operation-10-holder")
+        await match.scroll_into_view_if_needed()
+        await expect_touch_target(match)
+        await match.click()
+        await expect(dialog).to_have_accessible_name("Match holder")
+        await expect(dialog.get_by_text("Matching order codes")).to_be_visible()
+        await dialog.get_by_role("button", name="ER32 collet chuck").click()
+        await dialog.get_by_role("button", name="Save match").click()
+        await expect(dialog).not_to_be_visible()
+        await expect(match).to_have_text("Change match")
+        await expect(match).to_be_focused()
+        await expect(panel.get_by_text("Match holder", exact=True)).to_have_count(0)
+        await expect(panel.locator("#operation-11")).to_contain_text(
+            "ER32 collet chuck"
+        )
+        assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        await panel.get_by_role("link", name="All setups").click()
+        await expect(panel.get_by_role("searchbox")).to_have_value("DR06")
+        await expect(
+            panel.get_by_role("link", name="Review matches (0)")
+        ).to_be_visible()
+        index = await (await client.get("/v1/fusion/documents")).json()
+        assert len(index["documents"]) == 1
+        assert {m["state"] for m in index["components"]} == {"confirmed", "exact"}
+        assert before == await (await client.get("/v1/inventory")).json()
+        await page.get_by_role("link", name="Machines", exact=True).click()
+        await page.get_by_role("link", name="Inventory", exact=True).click()
+        await expect(page.get_by_role("link", name="Carbide drill")).to_be_visible()
+
+
+async def test_denied_fusion_refresh_clears_private_designs(
+    page: Page, service: str
+) -> None:
+    async with aiohttp.ClientSession(base_url=service) as client:
+        async with client.post(
+            "/v1/fusion/documents",
+            json=json.loads(setup_scan()),
+            headers={"Authorization": f"Bearer {TOKEN}", "Idempotency-Key": "demo"},
+        ) as response:
+            assert response.status == 200
+    await embedded_panel(page)
+    await page.get_by_role("link", name="Setups", exact=True).click()
+    await page.get_by_role("link", name="Latch plate").click()
+    await expect(page.locator("#operation-10")).to_be_visible()
+    await page.route("**/v1/fusion/documents", lambda route: route.fulfill(status=403))
+    await page.get_by_role("button", name="Refresh inventory").click()
+    await expect(page.locator("#problem")).to_be_visible()
+    await expect(page.locator("#views")).to_be_hidden()
+    await expect(page.locator("#setups")).to_be_empty()
+    await expect(page.get_by_text("Drill bolt circle", exact=False)).to_have_count(0)
