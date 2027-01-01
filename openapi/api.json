@@ -871,7 +871,7 @@
             "type": "string"
           },
           "kit_references": {
-            "description": "Cross-references only. A kit is not a stand-alone cutter or holder.",
+            "description": "For state \"kit\", the documented parent kits. Otherwise, related references only. Never add these to product or availability counts.",
             "items": {
               "$ref": "#/components/schemas/Identity"
             },
@@ -883,6 +883,7 @@
                 "$ref": "#/components/schemas/Identity"
               }
             ],
+            "description": "Stand-alone product only. Null for a kit match.",
             "nullable": true
           },
           "revision": {
@@ -1614,6 +1615,31 @@
         ],
         "type": "string"
       },
+      "KitHolder": {
+        "additionalProperties": false,
+        "description": "A holder listed by the kit manufacturer, not a loose stock item. One entry per order code, regardless of how many the kit contains.",
+        "properties": {
+          "gauge_length_mm": {
+            "format": "double",
+            "type": "number"
+          },
+          "part_number": {
+            "type": "string"
+          },
+          "source": {
+            "description": "Manufacturer source for this holder, cross-referenced to the kit.",
+            "format": "uint16",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "gauge_length_mm",
+          "part_number",
+          "source"
+        ],
+        "type": "object"
+      },
       "Library": {
         "properties": {
           "components": {
@@ -1742,6 +1768,7 @@
         "enum": [
           "exact",
           "catalog",
+          "kit",
           "confirmed",
           "unmatched",
           "review",
@@ -1952,6 +1979,12 @@
             "default": [],
             "items": {
               "$ref": "#/components/schemas/Connection"
+            },
+            "type": "array"
+          },
+          "kit_holders": {
+            "items": {
+              "$ref": "#/components/schemas/KitHolder"
             },
             "type": "array"
           },
@@ -2728,7 +2761,7 @@
   "info": {
     "description": "Private shop inventory. Send a bearer token. Mutations require Idempotency-Key. Item mutations also require the quoted revision in If-Match. Preview Ramp intake before applying.",
     "title": "Shop inventory",
-    "version": "0.6.0"
+    "version": "0.7.0"
   },
   "openapi": "3.0.3",
   "paths": {

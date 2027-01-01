@@ -30,6 +30,8 @@ Home Assistant panel / action -> HA companion         read-only consumers
   A source path or label change cannot replace CAM data. Decisions are versioned
   independently and resolved against active products and current catalog evidence
   on read. A shared component key never depends on a tool slot or receipt name.
+  A kit-only holder match references parent products once each, never bins.
+  It cannot stand in for a product, override a decision or hide a conflict.
   Fusion imports and decisions do not change inventory, the feed or Haas Stats.
 - **Event** is an append-only post-change snapshot with a global sequence, time,
   actor and optional note. Undo is another event and checks for slot conflicts.

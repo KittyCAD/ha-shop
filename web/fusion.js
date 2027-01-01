@@ -15,11 +15,14 @@ const source = "fusion/documents";
 const join = (...values) => values.filter(Boolean).join(" · ");
 const count = (n, noun) => n + " " + noun + (n === 1 ? "" : "s");
 const mm = (n) => (n == null ? "" : Number(n.toFixed(4)) + " mm");
-const pending = (m) => m && !m.product && m.state !== "unmatched";
+const kitMatch = (m) => m?.state === "kit";
+const identified = (m) => m?.product || kitMatch(m);
+const pending = (m) => m && !identified(m) && m.state !== "unmatched";
 const status = {
   exact: ["Part match", "success"],
   confirmed: ["Confirmed", "success"],
   catalog: ["Catalog match", "success"],
+  kit: ["Kit match", "info"],
   conflict: ["Check specs", "danger"],
   stale: ["Product changed", "warning"],
   ambiguous: ["Multiple products", "warning"],
@@ -60,6 +63,15 @@ function size(c) {
 function description(c) {
   return join(c.vendor, c.part_number, size(c));
 }
+// Fusion descriptions are editable and can name a different gauge. Lead
+// with the identity and gauge we actually matched, not the free-text label.
+function modelName(m) {
+  const c = m.component;
+  return kitMatch(m) ? [c.vendor, c.part_number].join(" ") : label(c);
+}
+function modelDetails(m) {
+  return kitMatch(m) ? size(m.component) : description(m.component);
+}
 function matchText(m) {
   return (
     m &&
@@ -68,6 +80,9 @@ function matchText(m) {
       description(m.component),
       m.product?.name,
       m.product?.part_number,
+      ...(kitMatch(m)
+        ? m.kit_references.map((k) => join(k.name, k.part_number))
+        : []),
     )
   );
 }
@@ -147,7 +162,7 @@ function schematic(m) {
         }[c.kind] ?? "assembly");
   return {
     product: {
-      name: label(c),
+      name: modelName(m),
       kind: m.product?.kind ?? kind,
       geometry: { verified: false },
     },
@@ -363,6 +378,9 @@ export class FusionPanel {
           ["pending", "To match"],
           ["holder", "Holders"],
           ["cutter", "Cutters"],
+          ...(filter.filter === "kit" || components.some(kitMatch)
+            ? [["kit", "Kit matches"]]
+            : []),
           ["all", "All"],
         ]
       : [
@@ -389,17 +407,29 @@ export class FusionPanel {
         (row) => filter.filter === "all" || row[filter.filter],
       );
       results.replaceChildren(...selected.map((row) => row.card));
-      status.textContent = review
-        ? count(selected.length, "component") +
-          " · One match applies across setups."
-        : join(
-            count(
-              selected.reduce((n, r) => n + r.total, 0),
-              "setup",
-            ),
-            count(selected.length, "design"),
-            "Fusion",
-          );
+      if (review && filter.filter === "kit") {
+        // Several Fusion definitions may refer to one holder code. Neither
+        // definitions nor the number of parent kits is an inventory count.
+        const codes = new Set(selected.map((row) => row.kitCode));
+        status.textContent = join(
+          count(codes.size, "part number"),
+          count(selected.length, "Fusion definition"),
+          "Not stock counts",
+        );
+      } else if (review) {
+        status.textContent =
+          count(selected.length, "component") +
+          " · One match applies across setups.";
+      } else {
+        status.textContent = join(
+          count(
+            selected.reduce((n, r) => n + r.total, 0),
+            "setup",
+          ),
+          count(selected.length, "design"),
+          "Fusion",
+        );
+      }
       if (!selected.length) {
         const text =
           review && !filter.q && filter.filter === "pending"
@@ -455,12 +485,16 @@ export class FusionPanel {
         badges.append(createStatusBadge(check + " to check", "danger"));
       if (s.outdated_references)
         badges.append(createStatusBadge("Old references", "warning"));
-      if (!badges.childElementCount && parts.length)
+      if (!badges.childElementCount && parts.length) {
+        const kit = parts.find(kitMatch);
         badges.append(
-          createStatusBadge(
-            parts.every((m) => m.product) ? "Matched" : "Reviewed",
-          ),
+          kit && parts.every(identified)
+            ? badge(kit)
+            : createStatusBadge(
+                parts.every(identified) ? "Matched" : "Reviewed",
+              ),
         );
+      }
       row.append(badges);
       return {
         card: row,
@@ -484,20 +518,28 @@ export class FusionPanel {
   reviewRows(components) {
     return components
       .map((m) => {
-        const c = m.component,
-          n = this.used.get(m.id)?.length ?? 0;
+        const c = m.component;
+        const uses = this.used.get(m.id) ?? [];
+        const n = uses.length;
+        // Two definitions can have the same order code and gauge. Show
+        // where each one is used so the rows don't look like duplicates.
+        const context = kitMatch(m)
+          ? uses.map(({ s, setup }) => join(title(s), setup.name))
+          : [];
         const preview = previewFrame();
         const card = equipmentCard(
           this.nav,
           this.page + "/match/" + m.id,
           "match-" + m.id,
-          label(c),
-          join(
-            c.vendor,
-            c.part_number,
-            c.role === "holder" ? "Holder" : "Cutter",
-            count(n, "setup"),
-          ),
+          modelName(m),
+          kitMatch(m)
+            ? join(size(c), context[0], n > 1 && "+ " + count(n - 1, "setup"))
+            : join(
+                c.vendor,
+                c.part_number,
+                c.role === "holder" ? "Holder" : "Cutter",
+                count(n, "setup"),
+              ),
           preview,
         );
         const state = element("span", "kit-row-status");
@@ -508,8 +550,10 @@ export class FusionPanel {
           card,
           n,
           pending: pending(m),
+          kit: kitMatch(m),
+          kitCode: kitMatch(m) ? c.part_number.trim().toLowerCase() : null,
           [c.role]: true,
-          text: words(matchText(m)),
+          text: words(join(matchText(m), context.join(" "))),
         };
       })
       .sort(
@@ -642,10 +686,11 @@ export class FusionPanel {
           cutter?.product?.name ||
           cutter?.component.name ||
           cutter?.component.kind;
-        const holderName =
-          holder?.product?.name ||
-          holder?.component.name ||
-          holder?.component.part_number;
+        const holderName = kitMatch(holder)
+          ? join(modelName(holder), modelDetails(holder))
+          : holder?.product?.name ||
+            holder?.component.name ||
+            holder?.component.part_number;
         copy.append(
           element("span", "equipment-card-name", join(tool, op.name)),
           element(
@@ -672,7 +717,7 @@ export class FusionPanel {
               "warning",
             ),
           );
-        }
+        } else if (kitMatch(holder)) badges.append(badge(holder));
         if (cutter) {
           const preview = previewFrame();
           preview.classList.add("kit-row-media");
@@ -816,11 +861,14 @@ export class FusionPanel {
         "part",
         "operation-" + op.id + "-" + c.role,
       );
-      linkTo.textContent = this.operator
-        ? m.product
+      if (kitMatch(m))
+        linkTo.textContent =
+          m.kit_references.length === 1 ? "View kit" : "View kits";
+      else if (!this.operator) linkTo.textContent = "View details";
+      else
+        linkTo.textContent = m.product
           ? "Change match"
-          : "Match " + name.toLowerCase()
-        : "View details";
+          : "Match " + name.toLowerCase();
       const row = element(
         "section",
         "kit-ledger-row kit-record-row equipment-card",
@@ -830,9 +878,9 @@ export class FusionPanel {
         element(
           "span",
           "equipment-card-name",
-          join(name, m.product?.name ?? label(c)),
+          join(name, m.product?.name ?? modelName(m)),
         ),
-        element("span", "equipment-card-meta", description(c)),
+        element("span", "equipment-card-meta", modelDetails(m)),
       );
       const actions = element("div", "actions kit-row-status");
       if (m.state !== "review") actions.append(badge(m));
@@ -859,7 +907,11 @@ export class FusionPanel {
     const c = m.component;
     const name = c.role === "holder" ? "holder" : "cutter";
     const body = this.controls.show(
-      this.operator ? "Match " + name : "Fusion " + name,
+      kitMatch(m)
+        ? "Kit holder"
+        : this.operator
+          ? "Match " + name
+          : "Fusion " + name,
     );
     const used = this.used.get(m.id) ?? [];
     const line = element("div", "badges");
@@ -867,29 +919,36 @@ export class FusionPanel {
       badge(m),
       element("span", "muted", count(used.length, "setup")),
     );
-    body.append(
-      line,
-      element("h3", "", label(c)),
-      element("p", "muted", description(c)),
-    );
+    body.append(line);
+    if (kitMatch(m)) {
+      body.append(element("h3", "", join(modelName(m), modelDetails(m))));
+      if (c.name) body.append(element("p", "muted", "Fusion label: " + c.name));
+      body.append(
+        element(
+          "p",
+          "muted",
+          "No loose spare is counted. Check the kit before use.",
+        ),
+      );
+    } else {
+      body.append(
+        element("h3", "", modelName(m)),
+        element("p", "muted", modelDetails(m)),
+      );
+    }
     const productLink = (product) => {
       const item = this.items.find(
         (i) => !i.stock.retired && sameProduct(product, i.product),
       );
-      const title = join(
-        product.name,
-        product.manufacturer,
-        product.part_number,
-      );
-      if (!item) return element("p", "", title);
-      const a = link(
+      const meta = join(product.manufacturer, product.part_number);
+      if (!item) return element("p", "", join(product.name, meta));
+      return equipmentCard(
         this.nav,
         "/item/" + item.id,
-        "part",
         "part-" + product.id,
+        product.name,
+        join(meta, item.stock.details.location),
       );
-      a.textContent = title;
-      return a;
     };
     if (m.product) body.append(heading("Shop product"), productLink(m.product));
     if (m.state === "conflict")
@@ -909,17 +968,25 @@ export class FusionPanel {
         ),
       );
     if (m.kit_references.length) {
-      body.append(
-        heading("Related kits"),
-        element(
-          "p",
-          "muted",
-          "A kit reference is not a separate tool in inventory.",
-        ),
-      );
-      for (const kit of m.kit_references) body.append(productLink(kit));
+      body.append(heading(kitMatch(m) ? "Listed in" : "Related kits"));
+      if (!kitMatch(m))
+        body.append(
+          element(
+            "p",
+            "muted",
+            "A kit reference is not a separate tool in inventory.",
+          ),
+        );
+      const kits = element("div", "kit-ledger");
+      for (const kit of m.kit_references) kits.append(productLink(kit));
+      body.append(kits);
     }
-    if (this.operator) this.picker(body, m, name);
+    if (this.operator && kitMatch(m)) {
+      const change = element("details", "kit-disclosure");
+      change.append(element("summary", "", "Change match"));
+      this.picker(change, m, name);
+      body.append(change);
+    } else if (this.operator) this.picker(body, m, name);
     if (used.length) {
       const uses = element("details", "kit-disclosure");
       uses.append(element("summary", "", "Where it’s used"));

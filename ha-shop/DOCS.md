@@ -150,3 +150,8 @@ or use `ha-shop --transport home-assistant fusion import --input FILE`.
 Imports are visible to Shop readers. Keep scan files private. **Review matches**
 lists each cutter and holder once across designs. A match is not a machine
 pairing, stock reservation or approval to run a toolpath.
+
+**Kit match** means the holder model is listed in a kit, not that a spare
+is available. Expand the operation and choose **View kit** or **View kits**
+for its inventory location. **Review matches → Kit matches** shows these
+holders separately. Choose **Change match** to correct one across setups.

@@ -186,6 +186,8 @@ pub struct DecisionRecord {
 pub enum MatchState {
     Exact,
     Catalog,
+    // Holder model identified in one or more kits. Not a stock match.
+    Kit,
     Confirmed,
     Unmatched,
     Review,
@@ -200,11 +202,19 @@ pub struct ComponentMatch {
     pub component: Component,
     pub revision: i64,
     pub state: MatchState,
+    /// Stand-alone product only. Null for a kit match.
     pub product: Option<Identity>,
     pub candidates: Vec<Identity>,
-    /// Cross-references only. A kit is not a stand-alone cutter or holder.
+    /// For state "kit", the documented parent kits. Otherwise, related
+    /// references only. Never add these to product or availability counts.
     pub kit_references: Vec<Identity>,
     pub decision: Option<DecisionRecord>,
+}
+
+impl ComponentMatch {
+    pub fn needs_review(&self) -> bool {
+        self.product.is_none() && !matches!(self.state, MatchState::Kit | MatchState::Unmatched)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

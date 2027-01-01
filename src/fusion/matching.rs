@@ -8,6 +8,8 @@ use crate::{
 };
 
 type Code = (String, String);
+// Only allow for round-off in decimal inch conversions.
+const TOLERANCE_MM: f64 = 0.001;
 
 pub(super) fn normalize(value: Option<&str>) -> Option<String> {
     let value = value?.trim().to_lowercase();
@@ -69,9 +71,39 @@ impl Candidate {
                 Flutes => c.flutes.map(f64::from),
                 _ => None,
             };
-            // Only allow for round-off in decimal inch conversions.
-            observed.is_none_or(|v| (nominal - v).abs() <= 0.001)
+            observed.is_none_or(|v| (nominal - v).abs() <= TOLERANCE_MM)
         })
+    }
+}
+
+#[derive(Default)]
+struct Kits {
+    // One entry per parent product, independent of bins, receipts and quantities.
+    related: BTreeMap<String, Identity>,
+    holder_gauges: BTreeMap<String, f64>,
+}
+
+impl Kits {
+    fn identify(&self, c: &Component) -> MatchState {
+        let Some(gauge) = c.length_mm else {
+            return MatchState::Review;
+        };
+        if c.role != Role::Holder
+            || c.kind.as_deref() != Some("holder")
+            || self.holder_gauges.is_empty()
+        {
+            return MatchState::Review;
+        }
+        // Check every parent, including those beyond the display limit.
+        let (min, max) = self
+            .holder_gauges
+            .values()
+            .fold((gauge, gauge), |(lo, hi), &g| (lo.min(g), hi.max(g)));
+        if max - min <= TOLERANCE_MM {
+            MatchState::Kit
+        } else {
+            MatchState::Conflict
+        }
     }
 }
 
@@ -81,7 +113,7 @@ pub(crate) struct Matcher {
     exact: BTreeMap<Code, BTreeSet<String>>,
     aliases: BTreeMap<Code, BTreeSet<String>>,
     numbers: BTreeMap<String, BTreeSet<String>>,
-    kits: BTreeMap<Code, BTreeMap<String, Identity>>,
+    kits: BTreeMap<Code, Kits>,
 }
 
 impl Matcher {
@@ -102,19 +134,30 @@ impl Matcher {
     }
 
     pub(crate) fn reference_kit(&mut self, sheet: &Sheet) {
+        if sheet.product.kind != Kind::ToolSet {
+            return;
+        }
+        let vendor = sheet.product.manufacturer.as_deref();
         for source in &sheet.sources {
-            if sheet.product.kind == Kind::ToolSet
-                && source.authority == Authority::Manufacturer
+            if source.authority == Authority::Manufacturer
                 && source.cross_reference.is_some()
-                && let Some(key) = code(
-                    sheet.product.manufacturer.as_deref(),
-                    source.part_number.as_deref(),
-                )
+                && let Some(key) = code(vendor, source.part_number.as_deref())
             {
                 self.kits
                     .entry(key)
                     .or_default()
+                    .related
                     .insert(sheet.product.id.clone(), sheet.product.clone());
+            }
+        }
+        // A cross-reference alone can also be an accessory or alternate SKU.
+        // Only explicitly documented membership can identify a holder.
+        for holder in &sheet.profile.kit_holders {
+            if let Some(key) = code(vendor, Some(&holder.part_number))
+                && let Some(kits) = self.kits.get_mut(&key)
+            {
+                kits.holder_gauges
+                    .insert(sheet.product.id.clone(), holder.gauge_length_mm);
             }
         }
     }
@@ -192,11 +235,8 @@ impl Matcher {
             decision,
         };
         let c = &result.component;
-        if let Some(key) = code(c.vendor.as_deref(), c.part_number.as_deref())
-            && let Some(related) = self.kits.get(&key)
-        {
-            result.kit_references = related.values().take(8).cloned().collect();
-        }
+        let key = code(c.vendor.as_deref(), c.part_number.as_deref());
+        let kits = key.as_ref().and_then(|k| self.kits.get(k));
         match result.decision.as_ref().map(|d| &d.choice) {
             Some(Choice::Link { product }) => {
                 if self.check(c, product).is_ok() {
@@ -208,7 +248,7 @@ impl Matcher {
             }
             Some(Choice::Unmatch) => result.state = MatchState::Unmatched,
             Some(Choice::Reset) | None => {
-                if let Some(key) = code(c.vendor.as_deref(), c.part_number.as_deref()) {
+                if let Some(key) = key {
                     let direct = self.exact.get(&key);
                     let ids: BTreeSet<_> = direct
                         .into_iter()
@@ -232,11 +272,28 @@ impl Matcher {
                                 MatchState::Catalog
                             }
                         };
+                    } else if ids.is_empty()
+                        && let Some(kits) = kits
+                    {
+                        // Never use a kit to bypass a direct match or conflict.
+                        result.state = kits.identify(c);
                     }
                 }
             }
         }
+        if let Some(kits) = kits {
+            result.kit_references = kits
+                .related
+                .values()
+                .filter(|p| {
+                    result.state != MatchState::Kit || kits.holder_gauges.contains_key(&p.id)
+                })
+                .take(8)
+                .cloned()
+                .collect();
+        }
         if result.product.is_none()
+            && result.state != MatchState::Kit
             && let Some(number) = normalize(c.part_number.as_deref())
             && let Some(ids) = self.numbers.get(&number)
         {

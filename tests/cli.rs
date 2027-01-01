@@ -1247,3 +1247,73 @@ async fn fusion_scan_cli_replays_and_reviews_whole_products() {
     assert!(error.contains("line 1") && !error.contains("redacted-sample"));
     server.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fusion_review_excludes_kit_only_holders_but_all_keeps_the_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let ctx = Context::new(store(&dir).await)
+        .with_token(OP, Access::Operator)
+        .unwrap();
+    let server = api::start("127.0.0.1:0".parse().unwrap(), ctx).unwrap();
+    let url = format!("http://{}", server.local_addr());
+    invoke(
+        &url,
+        &[
+            "add",
+            "--id",
+            "set",
+            "--name",
+            "Chuck set",
+            "--kind",
+            "tool_set",
+            "--part-number",
+            "SET-1",
+            "--manufacturer",
+            "Haas Tooling",
+        ],
+        b"",
+    );
+    let before = invoke(&url, &["list"], b"");
+    let mut file: Value = serde_json::from_str(include_str!("support/example-cam.json")).unwrap();
+    file["components"][1]["vendor"] = json!("Haas Automation");
+    invoke(
+        &url,
+        &["fusion", "import"],
+        &serde_json::to_vec(&file).unwrap(),
+    );
+    assert_eq!(
+        invoke(&url, &["fusion", "review"], b"")
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let mut sheet = invoke(&url, &["catalog", "init", "set"], b"");
+    sheet["sources"] = json!([
+        {"title":"Example set","authority":"manufacturer","part_number":"SET-1",
+         "url":"https://example.com/set","retrieved_at":"2026-01-10T11:20:00Z"},
+        {"title":"Example holder","authority":"manufacturer","part_number":"H1",
+         "cross_reference":{"inventory_part_number":"SET-1","basis":"Included holder"},
+         "url":"https://example.com/holder","retrieved_at":"2026-01-10T11:20:00Z"}
+    ]);
+    sheet["profile"]["kit_holders"] = json!([{"source":1,"gauge_length_mm":64,"part_number":"H1"}]);
+    invoke(
+        &url,
+        &["catalog", "publish", "--revision", "0"],
+        &serde_json::to_vec(&sheet).unwrap(),
+    );
+    let pending = invoke(&url, &["fusion", "review"], b"");
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    assert_eq!(pending[0]["component"]["role"], "cutter");
+    let all = invoke(&url, &["fusion", "review", "--all"], b"");
+    let m = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["state"] == "kit")
+        .unwrap();
+    assert_eq!(m["kit_references"][0]["id"], "set");
+    assert_eq!(m["product"], Value::Null);
+    assert_eq!(invoke(&url, &["list"], b""), before);
+    server.close().await.unwrap();
+}

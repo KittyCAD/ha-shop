@@ -152,12 +152,25 @@ pub struct SupportedModel {
     pub source: u16,
 }
 
+/// A holder listed by the kit manufacturer, not a loose stock item.
+/// One entry per order code, regardless of how many the kit contains.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KitHolder {
+    pub part_number: String,
+    pub gauge_length_mm: f64,
+    /// Manufacturer source for this holder, cross-referenced to the kit.
+    pub source: u16,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Profile {
     pub measurements: Vec<Measurement>,
     pub connections: Vec<Connection>,
     pub supported_models: Vec<SupportedModel>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kit_holders: Vec<KitHolder>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
@@ -247,6 +260,7 @@ impl Sheet {
             || self.files.len() > 48
             || self.profile.connections.len() > 64
             || self.profile.supported_models.len() > 128
+            || self.profile.kit_holders.len() > self.sources.len()
             || serde_json::to_vec(self)?.len() > 96 * 1024
         {
             return Err(Invalid("missing sources or catalog entry too large"));
@@ -328,8 +342,53 @@ impl Sheet {
         Ok(())
     }
 
+    fn validate_kit_holders(&self) -> Result<(), Error> {
+        if self.profile.kit_holders.is_empty() {
+            return Ok(());
+        }
+        let Some(kit) = self.product.part_number.as_deref() else {
+            return Err(Invalid("kit needs an order code"));
+        };
+        if self.product.kind != Kind::ToolSet
+            || self
+                .product
+                .manufacturer
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty())
+            || !self.sources.iter().any(|s| {
+                s.authority == Authority::Manufacturer
+                    && s.cross_reference.is_none()
+                    && s.part_number
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(kit))
+            })
+        {
+            return Err(Invalid(
+                "kit holders need a manufacturer listing for the tool set",
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for holder in &self.profile.kit_holders {
+            let source = self.source(holder.source)?;
+            let part = holder.part_number.trim().to_lowercase();
+            if source.authority != Authority::Manufacturer
+                || source.cross_reference.is_none()
+                || source.part_number.as_ref() != Some(&holder.part_number)
+                || part == kit.trim().to_lowercase()
+                || !seen.insert(part)
+                || !holder.gauge_length_mm.is_finite()
+                || holder.gauge_length_mm <= 0.0
+                || holder.gauge_length_mm > 1e6
+            {
+                return Err(Invalid("invalid or duplicate kit holder"));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_profile(&self) -> Result<(), Error> {
         use Dimension::*;
+        self.validate_kit_holders()?;
         let mut seen = BTreeSet::new();
         for m in &self.profile.measurements {
             self.evidence(m.source)?;
