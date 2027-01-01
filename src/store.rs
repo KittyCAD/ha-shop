@@ -19,10 +19,16 @@ use crate::{
 };
 
 mod catalog;
+mod fusion;
 mod provenance;
 
 #[derive(Clone)]
-pub struct Store(SqlitePool, Directory, pub(crate) Assets);
+pub struct Store(
+    SqlitePool,
+    Directory,
+    pub(crate) Assets,
+    fusion::LibraryFiles,
+);
 
 #[derive(FromRow)]
 struct ItemRow {
@@ -157,6 +163,7 @@ impl Store {
             pool,
             Directory::default(),
             Assets::open(path, budget, &published).await?,
+            fusion::LibraryFiles::default(),
         ))
     }
     pub fn directory(&self) -> &Directory {

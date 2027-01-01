@@ -17,6 +17,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
+from .components import Assembly
+
 CUTTERS = frozenset(
     {
         "drill",
@@ -76,6 +78,7 @@ def load_source(root: Path) -> Source:
             "export",
             "holder",
             "slot",
+            "sha256",
         }:
             raise SyncError("Unknown tool binding fields.")
         product = identifier(entry.get("product"))
@@ -99,12 +102,25 @@ def load_source(root: Path) -> Source:
             or path.stat().st_size > 4 * 1024 * 1024
         ):
             raise SyncError("Expected a regular local Fusion export.")
-        definition = path.read_text(encoding="utf-8")
+        content = path.read_bytes()
+        definition = content.decode("utf-8")
+        # T4 can be reassigned to a completely different assembly. Only
+        # publish the exact bytes the operator reviewed for this binding.
+        if machine or "sha256" in entry:
+            if entry.get("sha256") != hashlib.sha256(content).hexdigest():
+                raise SyncError("Recheck the reviewed export and its sha256.")
+        if machine:
+            try:
+                assembly = Assembly.read(definition)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                raise SyncError("Expected one reviewed Fusion assembly.") from exc
+            if not assembly.holder or assembly.holder.kind != "holder":
+                raise SyncError("The reviewed machine export needs a holder.")
         bindings.append(Binding(product, slot, holder, definition))
     return Source(machine, tuple(bindings))
 
 
-def inventory(machine: str | None) -> dict:
+def cli_executable() -> str:
     executable = shutil.which("ha-shop")
     if executable is None:
         for prefix in (Path.home() / ".nix-profile", Path("/run/current-system/sw")):
@@ -114,6 +130,11 @@ def inventory(machine: str | None) -> dict:
                 break
     if not executable:
         raise SyncError("Install the ha-shop CLI.")
+    return executable
+
+
+def inventory(machine: str | None) -> dict:
+    executable = cli_executable()
     arguments = ["tools", identifier(machine)] if machine else ["list"]
     result = subprocess.run(
         [executable, "--transport", "home-assistant", "--json", *arguments],

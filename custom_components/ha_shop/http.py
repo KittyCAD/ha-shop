@@ -29,6 +29,9 @@ _ROUTES = (
     (re.compile(rf"inventory/{_ID}/product"), {"PUT"}, set()),
     (re.compile(rf"products/{_ID}/catalog"), {"GET", "PUT"}, set()),
     (re.compile("catalog/changes"), {"GET"}, _PAGE),
+    (re.compile("fusion/documents"), {"GET", "POST"}, set()),
+    (re.compile(r"fusion/documents/[a-f0-9]{64}"), {"GET"}, {"version"}),
+    (re.compile(r"fusion/components/[a-f0-9]{64}/match"), {"PUT"}, set()),
     (
         re.compile("catalog/fit"),
         {"GET"},
@@ -210,6 +213,7 @@ class ShopView(HomeAssistantView):
             and result.status == 200
             and path not in {"imports/preview", "imports/check"}
             and not path.endswith("/catalog")
+            and not path.startswith("fusion/")
         ):
             self._hass.async_create_task(coordinator.async_request_refresh())
         response = web.Response(

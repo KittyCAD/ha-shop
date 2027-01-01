@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+- Scan saved Fusion setups and review operation order, toolpath status,
+  cutters and holders in **Setups**. Match a product once across designs.
+  Scans never post programs, change inventory or pair machine slots.
+- Import or inspect the same snapshots with `ha-shop fusion` and the API.
+- For the separate, optional machine library sync, pin each reviewed assembly
+  export with its SHA-256. A tool number alone cannot identify an assembly.
+
 ## 0.5.2
 
 - Transfer smaller specifications and model files through Home Assistant.

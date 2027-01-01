@@ -3,6 +3,7 @@
 //! an HA bearer credential. A read-only client cannot impersonate the adapter.
 mod catalog;
 mod download;
+mod fusion;
 use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::{Context as _, Result};
@@ -105,6 +106,13 @@ fn revision(req: &Request) -> Result<i64, HttpError> {
         .and_then(|s| s.parse().ok())
         .filter(|v| *v > 0)
         .ok_or_else(|| Error::Invalid("If-Match must be a quoted positive revision").into())
+}
+fn initial_revision(req: &Request) -> Result<i64, HttpError> {
+    if header(req, "if-match") == Some("\"0\"") {
+        Ok(0)
+    } else {
+        revision(req)
+    }
 }
 #[derive(Serialize, JsonSchema)]
 struct Private {
@@ -385,6 +393,7 @@ async fn static_asset(_req: Request, path: Path<Id>) -> Result<Response<Body>, H
         "kit.css" => asset("text/css", ha_app_ui::STYLESHEET),
         "assembly.js" => asset("text/javascript", ha_app_ui::web_asset!("assembly.js")),
         "catalog.js" => asset("text/javascript", ha_app_ui::web_asset!("catalog.js")),
+        "fusion.js" => asset("text/javascript", ha_app_ui::web_asset!("fusion.js")),
         "machines.js" => asset("text/javascript", ha_app_ui::web_asset!("machines.js")),
         "search.js" => asset("text/javascript", ha_app_ui::web_asset!("search.js")),
         "shop.js" => asset("text/javascript", ha_app_ui::web_asset!("shop.js")),
@@ -409,6 +418,10 @@ fn description() -> Result<ApiDescription<Arc<Context>>> {
         catalog::catalog_fit.into(),
         catalog::asset_put.into(),
         catalog::asset_get.into(),
+        fusion::fusion_library.into(),
+        fusion::fusion_import.into(),
+        fusion::fusion_show.into(),
+        fusion::fusion_match.into(),
         revise.into(),
         machines.into(),
         haas.into(),
@@ -442,7 +455,7 @@ pub fn openapi() -> Result<serde_json::Value> {
           "description":"Use one stable key for an operation and its retries.",
           "schema":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,96}$"}},
         "IfMatch":{"name":"If-Match","in":"header","required":true,
-          "description":"Quoted item revision or, for catalog writes, quoted catalog revision (0 for initial publication).",
+          "description":"Quoted item, catalog or Fusion match revision. Use 0 for the first publication or decision.",
           "schema":{"type":"string","example":"\"1\""}}
     });
     let paths = spec["paths"].as_object_mut().context("OpenAPI paths")?;

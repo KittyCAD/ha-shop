@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 
 use crate::{
-    api::{Id, Page, Reply, Request, authenticate, header, reply, revision, writer},
+    api::{Id, Page, Reply, Request, authenticate, header, initial_revision, reply, writer},
     assets::{Blob, MAX_BYTES},
     catalog::{CatalogChanges, Fit, FitQuery, ProductCatalog, Publication, Sheet},
     error::Error,
@@ -36,11 +36,7 @@ pub(super) async fn catalog_put(
     body: TypedBody<Sheet>,
 ) -> Result<Reply<Publication>, HttpError> {
     let auth = writer(&req)?;
-    let expected = if header(&req, "if-match") == Some("\"0\"") {
-        0
-    } else {
-        revision(&req)?
-    };
+    let expected = initial_revision(&req)?;
     Ok(reply(
         req.context()
             .store

@@ -208,12 +208,14 @@ a.equipment-card {
 }
 /* Keep every inventory link searchable. Estimate only until first paint;
    the Kit stacks the status below the name on narrow screens. */
-#rows > .equipment-card {
+#rows > .equipment-card,
+#setups .kit-ledger > a.equipment-card {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 3.75rem;
 }
 @media (max-width: 600px) {
-  #rows > .equipment-card {
+  #rows > .equipment-card,
+  #setups .kit-ledger > a.equipment-card {
     contain-intrinsic-block-size: auto 5.25rem;
   }
 }
@@ -327,5 +329,58 @@ a.kit-ledger-row:not(:has(.kit-row-copy)) {
   .dialog-footer .pairing-actions button {
     padding-inline: var(--space-1);
     font-size: 0.875rem;
+  }
+}
+/* Setups reuse the Kit ledger and the existing assembly schematics. */
+#setups > .actions {
+  justify-content: space-between;
+  min-height: var(--control-size);
+  margin-bottom: var(--space-3);
+}
+#setups :is(.kit-filter-toolbar, .kit-status-filters) {
+  margin-block: var(--space-2);
+}
+#setups :is(select, input),
+#body input[type="file"] {
+  min-width: 0;
+  max-width: 100%;
+}
+#setups :is(select, input) {
+  width: 100%;
+}
+#setups .actions a.part {
+  display: inline-flex;
+  min-height: var(--control-size);
+  align-items: center;
+}
+#setups summary.equipment-card {
+  position: relative;
+  padding-block: var(--space-3);
+  padding-inline-end: var(--space-5);
+}
+#setups summary.equipment-card::after {
+  content: "";
+  position: absolute;
+  inset-inline-end: var(--space-1);
+  top: calc(50% - 0.25rem);
+  width: 0.45rem;
+  height: 0.45rem;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(-45deg);
+}
+#setups details[open] > summary.equipment-card::after {
+  transform: rotate(45deg);
+}
+#setups .kit-disclosure > div {
+  margin-block-start: var(--space-2);
+}
+#setups summary::-webkit-details-marker {
+  display: none;
+}
+
+@media (max-width: 460px) {
+  #setups .kit-status-filter {
+    padding-inline: var(--space-2);
   }
 }

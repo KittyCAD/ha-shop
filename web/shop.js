@@ -21,6 +21,7 @@ import {
   slotsFor,
 } from "./assembly.js";
 import { indexParts, searchCatalog } from "./search.js";
+import { FusionPanel } from "./fusion.js";
 import {
   mountCatalog,
   sameProduct,
@@ -302,6 +303,7 @@ class ShopPanel extends HTMLElement {
         )
       : null;
   #machineView;
+  #fusion;
   #breakResult;
   #draw = new WeakMap();
   #role = "reader";
@@ -391,6 +393,7 @@ class ShopPanel extends HTMLElement {
           <section class="empty" id="empty" hidden></section>
         </section>
         <section id="machines" aria-label="Machines" hidden></section>
+        <section id="setups" aria-label="Setups" hidden></section>
       </main>
       <footer></footer>
       <dialog id="dialog" class="dialog-panel" aria-labelledby="heading">
@@ -517,6 +520,9 @@ class ShopPanel extends HTMLElement {
       // "./" on sign-out would leave that panel and target HA's root.
       writeLocal: (path, base) => new URL(path === "/" ? "" : "#" + path, base),
       parse: (path) =>
+        /^\/setups(?:\/import|\/(?:review|[a-f0-9]{64})(?:\/match\/[a-f0-9]{64})?)?$/.test(
+          path,
+        ) ||
         /^\/(?:new|item\/[a-zA-Z0-9_-]{1,96}|machines(?:\/[a-zA-Z0-9_-]{1,96}(?:\/(?:T\d{1,10}|pair|assign\/[a-zA-Z0-9_-]{1,96}))?)?)?$/.test(
           path,
         )
@@ -525,8 +531,22 @@ class ShopPanel extends HTMLElement {
       format: (route) => route,
       fallback: () => "/",
       render: (route, opener) => {
+        // A scan/match notice belongs to its destination, not to later views.
+        if (
+          this.#route !== route &&
+          (route.startsWith("/setups") || this.#route.startsWith("/setups")) &&
+          !this.#route.includes("/match/") &&
+          this.#route !== "/setups/import"
+        ) {
+          setNotice(this.#get("notice"), "");
+        }
         if (route.startsWith("/item/") && this.#route.startsWith("/machines"))
           this.#returnTo = this.#route;
+        else if (
+          route.startsWith("/item/") &&
+          this.#route.startsWith("/setups")
+        )
+          this.#returnTo = this.#route.split("/match/")[0];
         else if (route === "/" || route === "/new") this.#returnTo = "/";
         this.#route = route;
         if (opener) this.#opener = opener;
@@ -543,6 +563,7 @@ class ShopPanel extends HTMLElement {
           label: "Machines",
           href: this.#nav.url("/machines").href,
         },
+        { id: "/setups", label: "Setups", href: this.#nav.url("/setups").href },
       ],
       onNavigate: (route, event) => {
         event.preventDefault();
@@ -591,6 +612,8 @@ class ShopPanel extends HTMLElement {
     this.#items = [];
     this.#previews?.disconnect();
     this.#machineView = null;
+    this.#fusion?.dispose();
+    this.#fusion = undefined;
     this.#breakResult = null;
     this.#draw = new WeakMap();
     this.#cards.clear();
@@ -700,6 +723,7 @@ class ShopPanel extends HTMLElement {
   // stale machine choices, not another machine's pairing or an unrelated edit.
   #refreshRoute(previous, { force = false, items = this.#items } = {}) {
     if (force || !this.#get("dialog").open) return this.#showRoute();
+    if (this.#route.startsWith("/setups")) return;
     const edit = this.#get("edit");
     if (edit && !edit.hasAttribute("data-pairing")) return;
     const id = edit?.dataset.pairing;
@@ -727,6 +751,7 @@ class ShopPanel extends HTMLElement {
     if (
       !(this.#standalone ? this.#token : this.#userId) ||
       this.#busy ||
+      this.#fusion?.busy ||
       !this.#started ||
       this.#get("refresh").disabled
     )
@@ -744,6 +769,10 @@ class ShopPanel extends HTMLElement {
       const fleet = displayFleet(rawFleet);
       const first = !this.#auth;
       const accessChanged = info.access !== this.#role;
+      if (accessChanged) {
+        this.#fusion?.dispose();
+        this.#fusion = undefined;
+      }
       const previous = this.#fleet;
       const items = this.#items;
       const changed =
@@ -770,7 +799,9 @@ class ShopPanel extends HTMLElement {
       // A catalog publication has its own revision, not an inventory event.
       if (this.#fit && !this.#fit.loading) this.#runFit(true);
       this.#checkCatalog?.();
-      if (announce && !first)
+      if (this.#route.startsWith("/setups") && !this.#get("dialog").open) {
+        if (!first) await this.#fusion?.refresh();
+      } else if (announce && !first)
         setNotice(this.#get("notice"), "Inventory refreshed.");
       else if (first) setNotice(this.#get("notice"), "");
     } catch (error) {
@@ -1141,6 +1172,10 @@ class ShopPanel extends HTMLElement {
 
   #dismiss() {
     if (this.#busy) return;
+    if (this.#route.startsWith("/setups/"))
+      return this.#nav.backTo(
+        this.#route.replace(/\/match\/[a-f0-9]+$|\/import$/, ""),
+      );
     this.#nav.backTo(
       this.#route.startsWith("/machines/")
         ? this.#route.split("/").slice(0, 3).join("/")
@@ -1153,17 +1188,52 @@ class ShopPanel extends HTMLElement {
     this.#checkCatalog = undefined;
     const dialog = this.#get("dialog");
     const machines = this.#route.startsWith("/machines");
+    const setups = this.#route.startsWith("/setups");
+    const showSetups =
+      setups ||
+      (this.#route.startsWith("/item/") &&
+        this.#returnTo.startsWith("/setups"));
     const behind =
       machines ||
       (this.#route.startsWith("/item/") &&
         this.#returnTo.startsWith("/machines"));
     const route = machines ? this.#route : this.#returnTo;
-    this.#get("inventory").hidden = !this.#auth || behind;
+    this.#get("inventory").hidden = !this.#auth || behind || showSetups;
     if (this.#galleryDirty && !this.#get("inventory").hidden) this.#render();
     this.#get("machines").hidden = !this.#auth || !behind;
     this.#get("add").hidden =
-      !this.#auth || behind || this.#role !== "operator";
-    this.#views.setActive(behind ? "/machines" : "/");
+      !this.#auth || behind || showSetups || this.#role !== "operator";
+    this.#views.setActive(showSetups ? "/setups" : behind ? "/machines" : "/");
+    if (!this.#auth || !showSetups) this.#fusion?.leave();
+    if (this.#auth && showSetups) {
+      this.#fusion ??= new FusionPanel(this.#get("setups"), {
+        nav: this.#nav,
+        request: (path, options) => this.#request(path, options),
+        show: (title) => this.#show(title),
+        dismiss: () => this.#dismiss(),
+        notice: (message) => setNotice(this.#get("notice"), message),
+        illustrate: (node, draw) => this.#illustrate(node, draw),
+        unobserve: (node) => this.#previews?.unobserve(node),
+        uid,
+      });
+      const path = setups ? this.#route : this.#returnTo;
+      const sheet = path.includes("/match/") || path.endsWith("/import");
+      const closing = setups && !sheet && dialog.open;
+      if (closing) dialog.close();
+      this.#fusion.open(path, this.#items, this.#role === "operator");
+      if (setups) {
+        if (closing) {
+          const target = this.#opener?.id && this.#get(this.#opener.id);
+          (
+            target ||
+            this.#get("setup-search") ||
+            this.#get("all-setups")
+          )?.focus({ preventScroll: true });
+          this.#opener = null;
+        }
+        return;
+      }
+    }
     const [, , machineId, slotId] = route.split("/");
     // Opening a slot, closing it or moving between tabs shouldn't rebuild
     // the tool table or discard its search and filters.

@@ -23,6 +23,8 @@ use uuid::Uuid;
 
 #[path = "cli/catalog.rs"]
 mod catalog;
+#[path = "cli/fusion.rs"]
+mod fusion;
 #[path = "cli/intake.rs"]
 mod intake;
 
@@ -125,6 +127,11 @@ enum Command {
     Catalog {
         #[command(subcommand)]
         action: catalog::Command,
+    },
+    /// Saved Fusion setups, toolpaths and cutter or holder matches.
+    Fusion {
+        #[command(subcommand)]
+        action: fusion::Command,
     },
     /// List read-only enrollments and availability from Haas Stats.
     Machines,
@@ -645,6 +652,7 @@ async fn main() -> Result<()> {
     let api = Api::new(&cli)?;
     match cli.command {
         Command::Catalog { action } => catalog::run(&api, action, cli.json).await,
+        Command::Fusion { action } => fusion::run(&api, action, cli.json).await,
         Command::System => output(&send::<System>(api.get("/system")).await?),
         Command::Summary => output(&send::<Summary>(api.get("/summary")).await?),
         Command::List {

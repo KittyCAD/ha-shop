@@ -27,6 +27,8 @@ options.json
 *.assets/
 *.csv
 *.jsonl
+*.ndjson
+shop-setups*.json
 *receipts*.json
 *ramp*.json
 *.db-*

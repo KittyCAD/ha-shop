@@ -25,6 +25,12 @@ Home Assistant panel / action -> HA companion         read-only consumers
   measurements, directional interfaces and immutable files by SHA-256. They
   have their own sequence. Nothing in a sheet verifies the physical tool,
   writes a machine or changes the inventory cursor.
+- **[Fusion](../fusion/)** snapshots are immutable by hub, file and saved
+  version. The head and current component index advance in the same transaction.
+  A source path or label change cannot replace CAM data. Decisions are versioned
+  independently and resolved against active products and current catalog evidence
+  on read. A shared component key never depends on a tool slot or receipt name.
+  Fusion imports and decisions do not change inventory, the feed or Haas Stats.
 - **Event** is an append-only post-change snapshot with a global sequence, time,
   actor and optional note. Undo is another event and checks for slot conflicts.
   Receipts and product changes are not silently reversed by stock undo.

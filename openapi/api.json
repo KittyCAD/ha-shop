@@ -12,7 +12,7 @@
         }
       },
       "IfMatch": {
-        "description": "Quoted item revision or, for catalog writes, quoted catalog revision (0 for initial publication).",
+        "description": "Quoted item, catalog or Fusion match revision. Use 0 for the first publication or decision.",
         "in": "header",
         "name": "If-Match",
         "required": true,
@@ -457,6 +457,186 @@
         ],
         "type": "object"
       },
+      "CamDocument": {
+        "additionalProperties": false,
+        "properties": {
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/Component"
+            },
+            "type": "array"
+          },
+          "file_id": {
+            "type": "string"
+          },
+          "folders": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "hub_id": {
+            "type": "string"
+          },
+          "modified": {
+            "description": "Saved Fusion file modification time in UTC epoch seconds.",
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "outdated_references": {
+            "type": "boolean"
+          },
+          "programs": {
+            "items": {
+              "$ref": "#/components/schemas/Program"
+            },
+            "type": "array"
+          },
+          "project": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "schema": {
+            "format": "uint8",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "setups": {
+            "items": {
+              "$ref": "#/components/schemas/Setup"
+            },
+            "type": "array"
+          },
+          "version": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "version_id": {
+            "type": "string"
+          },
+          "web_url": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "components",
+          "file_id",
+          "hub_id",
+          "name",
+          "outdated_references",
+          "programs",
+          "project",
+          "project_id",
+          "schema",
+          "setups",
+          "version",
+          "version_id"
+        ],
+        "type": "object"
+      },
+      "CamOperation": {
+        "additionalProperties": false,
+        "properties": {
+          "assembly_gauge_mm": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "cutter": {
+            "description": "Zero-based component indexes, not inventory IDs or tool numbers.",
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "diameter_offset": {
+            "format": "uint32",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "error": {
+            "type": "boolean"
+          },
+          "feed_mm_min": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "generating": {
+            "type": "boolean"
+          },
+          "has_toolpath": {
+            "type": "boolean"
+          },
+          "holder": {
+            "format": "uint",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "length_offset": {
+            "format": "uint32",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "number": {
+            "format": "uint32",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "preset": {
+            "nullable": true,
+            "type": "string"
+          },
+          "spindle_rpm": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "strategy": {
+            "nullable": true,
+            "type": "string"
+          },
+          "suppressed": {
+            "type": "boolean"
+          },
+          "valid": {
+            "nullable": true,
+            "type": "boolean"
+          },
+          "warning": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "error",
+          "generating",
+          "has_toolpath",
+          "id",
+          "name",
+          "suppressed",
+          "warning"
+        ],
+        "type": "object"
+      },
       "Candidate": {
         "properties": {
           "available": {
@@ -556,6 +736,173 @@
         ],
         "type": "object"
       },
+      "Choice": {
+        "description": "A decision is about a product, never a bin. Send the identity shown to the reviewer so a relabeled product cannot silently receive the link.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "link"
+                ],
+                "type": "string"
+              },
+              "product": {
+                "$ref": "#/components/schemas/Identity"
+              }
+            },
+            "required": [
+              "action",
+              "product"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "unmatch"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "action": {
+                "enum": [
+                  "reset"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "action"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Component": {
+        "additionalProperties": false,
+        "properties": {
+          "diameter_mm": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "flutes": {
+            "format": "uint16",
+            "minimum": 0,
+            "nullable": true,
+            "type": "integer"
+          },
+          "guid": {
+            "nullable": true,
+            "type": "string"
+          },
+          "kind": {
+            "nullable": true,
+            "type": "string"
+          },
+          "length_mm": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "name": {
+            "nullable": true,
+            "type": "string"
+          },
+          "part_number": {
+            "nullable": true,
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/Role"
+          },
+          "shank_mm": {
+            "format": "double",
+            "nullable": true,
+            "type": "number"
+          },
+          "shape": {
+            "description": "Fingerprint of geometry, not of feeds, T numbers or the other component.",
+            "nullable": true,
+            "type": "string"
+          },
+          "vendor": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "type": "object"
+      },
+      "ComponentMatch": {
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/Identity"
+            },
+            "type": "array"
+          },
+          "component": {
+            "$ref": "#/components/schemas/Component"
+          },
+          "decision": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/DecisionRecord"
+              }
+            ],
+            "nullable": true
+          },
+          "id": {
+            "type": "string"
+          },
+          "kit_references": {
+            "description": "Cross-references only. A kit is not a stand-alone cutter or holder.",
+            "items": {
+              "$ref": "#/components/schemas/Identity"
+            },
+            "type": "array"
+          },
+          "product": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Identity"
+              }
+            ],
+            "nullable": true
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/MatchState"
+          }
+        },
+        "required": [
+          "candidates",
+          "component",
+          "id",
+          "kit_references",
+          "revision",
+          "state"
+        ],
+        "type": "object"
+      },
       "Connection": {
         "additionalProperties": false,
         "properties": {
@@ -639,6 +986,34 @@
         ],
         "type": "string"
       },
+      "DecisionRecord": {
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "changed_at": {
+            "type": "string"
+          },
+          "choice": {
+            "$ref": "#/components/schemas/Choice"
+          },
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "actor",
+          "changed_at",
+          "choice",
+          "id",
+          "revision"
+        ],
+        "type": "object"
+      },
       "Details": {
         "additionalProperties": false,
         "properties": {
@@ -690,6 +1065,82 @@
           "thread_pitch_mm"
         ],
         "type": "string"
+      },
+      "DocumentSummary": {
+        "properties": {
+          "folders": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "type": "string"
+          },
+          "modified": {
+            "format": "int64",
+            "nullable": true,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "outdated_references": {
+            "type": "boolean"
+          },
+          "programs": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "project": {
+            "type": "string"
+          },
+          "setups": {
+            "items": {
+              "$ref": "#/components/schemas/SetupSummary"
+            },
+            "type": "array"
+          },
+          "version": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "outdated_references",
+          "programs",
+          "project",
+          "setups",
+          "version"
+        ],
+        "type": "object"
+      },
+      "DocumentView": {
+        "properties": {
+          "document": {
+            "$ref": "#/components/schemas/CamDocument"
+          },
+          "matches": {
+            "description": "Same order as document.components. Historical CAM, current inventory.",
+            "items": {
+              "$ref": "#/components/schemas/ComponentMatch"
+            },
+            "type": "array"
+          },
+          "saved": {
+            "$ref": "#/components/schemas/SavedDocument"
+          }
+        },
+        "required": [
+          "document",
+          "matches",
+          "saved"
+        ],
+        "type": "object"
       },
       "Error": {
         "description": "Error information from a response.",
@@ -1163,6 +1614,28 @@
         ],
         "type": "string"
       },
+      "Library": {
+        "properties": {
+          "components": {
+            "description": "One result per distinct component in the latest version of each job.",
+            "items": {
+              "$ref": "#/components/schemas/ComponentMatch"
+            },
+            "type": "array"
+          },
+          "documents": {
+            "items": {
+              "$ref": "#/components/schemas/SavedDocument"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "components",
+          "documents"
+        ],
+        "type": "object"
+      },
       "Location": {
         "additionalProperties": false,
         "description": "A piece physically seen in an enrolled machine. A missing slot refers to its one pending placement, never a wildcard or a spare.",
@@ -1264,6 +1737,19 @@
           "status"
         ],
         "type": "object"
+      },
+      "MatchState": {
+        "enum": [
+          "exact",
+          "catalog",
+          "confirmed",
+          "unmatched",
+          "review",
+          "ambiguous",
+          "conflict",
+          "stale"
+        ],
+        "type": "string"
       },
       "Measurement": {
         "additionalProperties": false,
@@ -1484,6 +1970,36 @@
             "type": "array"
           }
         },
+        "type": "object"
+      },
+      "Program": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "operations": {
+            "description": "Operation IDs in Fusion's filtered posting order, including repeats.",
+            "items": {
+              "format": "int32",
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "post": {
+            "nullable": true,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "operations"
+        ],
         "type": "object"
       },
       "Property": {
@@ -1722,12 +2238,142 @@
           }
         ]
       },
+      "Role": {
+        "enum": [
+          "cutter",
+          "holder"
+        ],
+        "type": "string"
+      },
+      "SavedDocument": {
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "imported_at": {
+            "type": "string"
+          },
+          "summary": {
+            "$ref": "#/components/schemas/DocumentSummary"
+          }
+        },
+        "required": [
+          "actor",
+          "imported_at",
+          "summary"
+        ],
+        "type": "object"
+      },
       "Scope": {
         "enum": [
           "part",
           "family"
         ],
         "type": "string"
+      },
+      "Setup": {
+        "additionalProperties": false,
+        "properties": {
+          "fixtures": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "machine": {
+            "nullable": true,
+            "type": "string"
+          },
+          "material": {
+            "nullable": true,
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "operations": {
+            "items": {
+              "$ref": "#/components/schemas/CamOperation"
+            },
+            "type": "array"
+          },
+          "stock_mode": {
+            "nullable": true,
+            "type": "string"
+          },
+          "wcs_cm": {
+            "description": "Fusion's native 4 x 4 work coordinate transform, with translation in cm.",
+            "items": {
+              "format": "double",
+              "type": "number"
+            },
+            "maxItems": 16,
+            "minItems": 16,
+            "nullable": true,
+            "type": "array"
+          }
+        },
+        "required": [
+          "fixtures",
+          "id",
+          "kind",
+          "name",
+          "operations"
+        ],
+        "type": "object"
+      },
+      "SetupSummary": {
+        "properties": {
+          "attention": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "components": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "id": {
+            "format": "int32",
+            "type": "integer"
+          },
+          "machine": {
+            "nullable": true,
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "operations": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paths": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "attention",
+          "components",
+          "id",
+          "name",
+          "operations",
+          "paths"
+        ],
+        "type": "object"
       },
       "Sheet": {
         "additionalProperties": false,
@@ -2082,7 +2728,7 @@
   "info": {
     "description": "Private shop inventory. Send a bearer token. Mutations require Idempotency-Key. Item mutations also require the quoted revision in If-Match. Preview Ramp intake before applying.",
     "title": "Shop inventory",
-    "version": "0.5.2"
+    "version": "0.6.0"
   },
   "openapi": "3.0.3",
   "paths": {
@@ -2577,6 +3223,257 @@
         "summary": "Read durable changes after a snapshot cursor. Each entry has the post-change item.",
         "tags": [
           "events"
+        ]
+      }
+    },
+    "/v1/fusion/components/{id}/match": {
+      "put": {
+        "description": "If-Match is the component revision, initially \"0\".",
+        "operationId": "fusion_match",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          },
+          {
+            "$ref": "#/components/parameters/IfMatch"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Choice"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionRecord"
+                }
+              }
+            },
+            "description": "successful operation",
+            "headers": {
+              "cache-control": {
+                "required": true,
+                "schema": {
+                  "type": "string"
+                },
+                "style": "simple"
+              },
+              "etag": {
+                "schema": {
+                  "nullable": true,
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Remember a product match, reject a match or restore automatic matching.",
+        "tags": [
+          "fusion"
+        ]
+      }
+    },
+    "/v1/fusion/documents": {
+      "get": {
+        "operationId": "fusion_library",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                }
+              }
+            },
+            "description": "successful operation",
+            "headers": {
+              "cache-control": {
+                "required": true,
+                "schema": {
+                  "type": "string"
+                },
+                "style": "simple"
+              },
+              "etag": {
+                "schema": {
+                  "nullable": true,
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Latest setup summaries and a deduplicated list of cutter and holder matches.",
+        "tags": [
+          "fusion"
+        ]
+      },
+      "post": {
+        "operationId": "fusion_import",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CamDocument"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SavedDocument"
+                }
+              }
+            },
+            "description": "successful operation",
+            "headers": {
+              "cache-control": {
+                "required": true,
+                "schema": {
+                  "type": "string"
+                },
+                "style": "simple"
+              },
+              "etag": {
+                "schema": {
+                  "nullable": true,
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Import one saved design. Does not post, reserve stock or install tools.",
+        "tags": [
+          "fusion"
+        ]
+      }
+    },
+    "/v1/fusion/documents/{id}": {
+      "get": {
+        "operationId": "fusion_show",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "version",
+            "schema": {
+              "format": "int64",
+              "nullable": true,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentView"
+                }
+              }
+            },
+            "description": "successful operation",
+            "headers": {
+              "cache-control": {
+                "required": true,
+                "schema": {
+                  "type": "string"
+                },
+                "style": "simple"
+              },
+              "etag": {
+                "schema": {
+                  "nullable": true,
+                  "type": "string"
+                },
+                "style": "simple"
+              }
+            }
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          },
+          "5XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Inspect ordered setup operations, NC program references and current matches.",
+        "tags": [
+          "fusion"
         ]
       }
     },
@@ -3594,6 +4491,9 @@
     },
     {
       "name": "events"
+    },
+    {
+      "name": "fusion"
     },
     {
       "name": "imports"

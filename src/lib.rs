@@ -3,6 +3,7 @@ pub mod api;
 pub mod assets;
 pub mod catalog;
 pub mod error;
+pub mod fusion;
 pub mod haas;
 pub mod model;
 pub mod ramp;
