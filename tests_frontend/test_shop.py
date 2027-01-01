@@ -1977,6 +1977,13 @@ async def seed_kit_holders(client: aiohttp.ClientSession) -> None:
         "/v1/fusion/documents", json=job, headers={"Idempotency-Key": "kit-job"}
     )
     assert response.status == 200, await response.text()
+    # Same order code, different saved geometry. Neither is a stock unit.
+    job.update(file_id="demo:bracket", version_id="demo:bracket:1", name="Bracket")
+    job["components"][1].update(shape="c" * 64)
+    response = await client.post(
+        "/v1/fusion/documents", json=job, headers={"Idempotency-Key": "kit-bracket"}
+    )
+    assert response.status == 200, await response.text()
 
 
 @pytest.mark.parametrize("width", [320, 390, 1280])
@@ -2007,8 +2014,12 @@ async def test_kit_holder_is_one_model_not_a_spare(
         await expect(panel.get_by_text("Nothing left to match.")).to_be_visible()
         await panel.get_by_role("button", name="Kit matches").click()
         await panel.get_by_role("searchbox").fill("SET2")
-        row = panel.get_by_role("link", name="Acme CH-64")
-        await expect(row).to_have_count(1)
+        await expect(panel).to_contain_text(
+            "1 part number · 2 Fusion definitions · Not stock counts"
+        )
+        rows = panel.get_by_role("link", name="Acme CH-64")
+        await expect(rows).to_have_count(2)
+        row = rows.first
         await expect(row).to_contain_text("Kit match")
         await expect(row).to_contain_text("64 mm gauge")
         await expect(row).not_to_contain_text("80 mm gauge")
@@ -2025,6 +2036,9 @@ async def test_kit_holder_is_one_model_not_a_spare(
         await expect_touch_target(view)
         await view.press("Enter")
         await expect(dialog).to_have_accessible_name("Kit holder")
+        await expect(
+            dialog.get_by_role("heading", name="Acme CH-64 · 64 mm gauge")
+        ).to_be_visible()
         await expect(dialog).to_contain_text(
             "Fusion label: Old description, 80 mm gauge"
         )

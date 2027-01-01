@@ -407,17 +407,29 @@ export class FusionPanel {
         (row) => filter.filter === "all" || row[filter.filter],
       );
       results.replaceChildren(...selected.map((row) => row.card));
-      status.textContent = review
-        ? count(selected.length, "component") +
-          " · One match applies across setups."
-        : join(
-            count(
-              selected.reduce((n, r) => n + r.total, 0),
-              "setup",
-            ),
-            count(selected.length, "design"),
-            "Fusion",
-          );
+      if (review && filter.filter === "kit") {
+        // Several Fusion definitions may refer to one holder code. Neither
+        // definitions nor the number of parent kits is an inventory count.
+        const codes = new Set(selected.map((row) => row.kitCode));
+        status.textContent = join(
+          count(codes.size, "part number"),
+          count(selected.length, "Fusion definition"),
+          "Not stock counts",
+        );
+      } else if (review) {
+        status.textContent =
+          count(selected.length, "component") +
+          " · One match applies across setups.";
+      } else {
+        status.textContent = join(
+          count(
+            selected.reduce((n, r) => n + r.total, 0),
+            "setup",
+          ),
+          count(selected.length, "design"),
+          "Fusion",
+        );
+      }
       if (!selected.length) {
         const text =
           review && !filter.q && filter.filter === "pending"
@@ -530,6 +542,7 @@ export class FusionPanel {
           n,
           pending: pending(m),
           kit: kitMatch(m),
+          kitCode: kitMatch(m) ? c.part_number.trim().toLowerCase() : null,
           [c.role]: true,
           text: words(matchText(m)),
         };
@@ -897,13 +910,23 @@ export class FusionPanel {
       badge(m),
       element("span", "muted", count(used.length, "setup")),
     );
-    body.append(
-      line,
-      element("h3", "", modelName(m)),
-      element("p", "muted", modelDetails(m)),
-    );
-    if (kitMatch(m) && c.name)
-      body.append(element("p", "muted", "Fusion label: " + c.name));
+    body.append(line);
+    if (kitMatch(m)) {
+      body.append(element("h3", "", join(modelName(m), modelDetails(m))));
+      if (c.name) body.append(element("p", "muted", "Fusion label: " + c.name));
+      body.append(
+        element(
+          "p",
+          "muted",
+          "No loose spare is counted. Check the kit before use.",
+        ),
+      );
+    } else {
+      body.append(
+        element("h3", "", modelName(m)),
+        element("p", "muted", modelDetails(m)),
+      );
+    }
     const productLink = (product) => {
       const item = this.items.find(
         (i) => !i.stock.retired && sameProduct(product, i.product),
@@ -936,16 +959,15 @@ export class FusionPanel {
         ),
       );
     if (m.kit_references.length) {
-      body.append(
-        heading(kitMatch(m) ? "Listed in" : "Related kits"),
-        element(
-          "p",
-          "muted",
-          kitMatch(m)
-            ? "The holder model matches. No loose spare is counted. Check the kit before use."
-            : "A kit reference is not a separate tool in inventory.",
-        ),
-      );
+      body.append(heading(kitMatch(m) ? "Listed in" : "Related kits"));
+      if (!kitMatch(m))
+        body.append(
+          element(
+            "p",
+            "muted",
+            "A kit reference is not a separate tool in inventory.",
+          ),
+        );
       const kits = element("div", "kit-ledger");
       for (const kit of m.kit_references) kits.append(productLink(kit));
       body.append(kits);
