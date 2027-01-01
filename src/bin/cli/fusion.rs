@@ -9,7 +9,8 @@ use ha_shop::{
     assets::check_hash,
     catalog::Identity,
     fusion::{
-        CamDocument, Choice, DecisionRecord, DocumentView, Library, MAX_DOCUMENT, SavedDocument,
+        CamDocument, Choice, ComponentMatch, DecisionRecord, DocumentView, Library, MAX_DOCUMENT,
+        SavedDocument,
     },
     model::Product,
 };
@@ -52,6 +53,7 @@ pub(crate) enum Command {
     },
     /// List unresolved cutters and holders once across all current designs.
     Review {
+        /// Include resolved models, including kit-only holders, and rejected matches.
         #[arg(long)]
         all: bool,
     },
@@ -194,9 +196,7 @@ pub(crate) async fn run(api: &Api, command: Command, json: bool) -> Result<()> {
         Command::Review { all } => {
             let mut library: Library = send(api.get(DOCUMENTS)).await?;
             if !all {
-                library.components.retain(|c| {
-                    c.product.is_none() && c.state != ha_shop::fusion::MatchState::Unmatched
-                });
+                library.components.retain(ComponentMatch::needs_review);
             }
             if json {
                 return output(&library.components);

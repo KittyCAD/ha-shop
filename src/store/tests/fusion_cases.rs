@@ -404,3 +404,260 @@ async fn fusion_a_kit_does_not_count_as_a_loose_cutter() {
             .is_err()
     );
 }
+
+fn kit_sheet(kit: &Product, gauge: f64) -> Sheet {
+    let sku = &kit.part_number;
+    serde_json::from_value(json!({
+        "product": Identity::from(kit),
+        "sources": [
+            {"authority":"manufacturer","title":"Kit contents","part_number":sku,
+             "url":"https://example.org/kit","retrieved_at":"2026-01-01T00:00:00Z"},
+            {"authority":"manufacturer","title":"Holder","part_number":"H1",
+             "cross_reference":{"inventory_part_number":sku,"basis":"Listed in kit contents"},
+             "url":"https://example.org/holder","retrieved_at":"2026-01-01T00:00:00Z"}
+        ],
+        "profile":{"kit_holders":[{"part_number":"H1","source":1,"gauge_length_mm":gauge}]}
+    }))
+    .unwrap()
+}
+
+fn kit_job() -> CamDocument {
+    let mut job = design();
+    job.components[1].vendor = Some("Acme".into());
+    job
+}
+
+#[tokio::test]
+async fn fusion_identifies_one_holder_across_kits_bins_and_repeated_jobs_without_counting_it() {
+    let (dir, store) = setup().await;
+    let a = create(&store, "a", Kind::ToolSet, 3).await;
+    let b = create(&store, "b", Kind::ToolSet, 2).await;
+    let mut extra = stock("extra", Kind::ToolSet, 5);
+    extra.product = a.product.clone();
+    store.create(write("second-bin"), &extra).await.unwrap();
+    let before = store.snapshot(&Filter::default()).await.unwrap();
+    let mut job = kit_job();
+    let id = job.id().unwrap();
+    store.import_fusion(write("first"), &job).await.unwrap();
+    for kit in [&a, &b] {
+        let mut sheet = kit_sheet(&kit.product, 64.0);
+        // More than one manufacturer link for the same part is still one kit.
+        sheet.sources.push(sheet.sources[1].clone());
+        store
+            .publish(write(&format!("spec-{}", kit.id)), &kit.id, 0, &sheet)
+            .await
+            .unwrap();
+    }
+    store.import_fusion(write("again"), &job).await.unwrap();
+    job.file_id = "job-2".into();
+    store.import_fusion(write("copy"), &job).await.unwrap();
+    store.close().await;
+    let store = Store::open(&dir.path().join("shop.db")).await.unwrap();
+    let view = store.fusion_document(&id, None).await.unwrap();
+    let m = &view.matches[1];
+    assert_eq!(m.state, MatchState::Kit);
+    assert!(m.product.is_none() && m.candidates.is_empty() && m.decision.is_none());
+    assert_eq!(
+        m.kit_references,
+        vec![Identity::from(&a.product), Identity::from(&b.product)]
+    );
+    let lib = store.fusion_library().await.unwrap();
+    assert_eq!(lib.documents.len(), 2);
+    assert_eq!(lib.components.len(), 2);
+    assert_eq!(
+        lib.components.iter().filter(|c| c.state == m.state).count(),
+        1
+    );
+    let wrong = Choice::Link {
+        product: Identity::from(&a.product),
+    };
+    assert!(
+        store
+            .decide_fusion(write("no"), &m.id, 0, &wrong)
+            .await
+            .is_err()
+    );
+    store
+        .decide_fusion(write("reject"), &m.id, 0, &Choice::Unmatch)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.fusion_document(&id, None).await.unwrap().matches[1].state,
+        MatchState::Unmatched
+    );
+    store
+        .decide_fusion(write("undo"), &m.id, 1, &Choice::Reset)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.fusion_document(&id, None).await.unwrap().matches[1].state,
+        m.state
+    );
+    let after = store.snapshot(&Filter::default()).await.unwrap();
+    assert_eq!(after.cursor, before.cursor);
+    assert_eq!(after.items, before.items);
+    assert!(store.directory().snapshot().await.machines.is_empty());
+}
+
+#[tokio::test]
+async fn fusion_kit_requires_current_explicit_membership_and_a_matching_holder_gauge() {
+    let (_dir, store) = setup().await;
+    let kit = create(&store, "kit", Kind::ToolSet, 1).await;
+    let mut job = kit_job();
+    let id = job.id().unwrap();
+    store.import_fusion(write("design"), &job).await.unwrap();
+    let mut sheet = kit_sheet(&kit.product, 64.0);
+    let members = std::mem::take(&mut sheet.profile.kit_holders);
+    store
+        .publish(write("reference"), "kit", 0, &sheet)
+        .await
+        .unwrap();
+    let view = store.fusion_document(&id, None).await.unwrap();
+    assert_eq!(view.matches[1].state, MatchState::Review);
+    assert_eq!(view.matches[1].kit_references.len(), 1);
+    sheet.profile.kit_holders = members;
+    store
+        .publish(write("evidence"), "kit", 1, &sheet)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.fusion_document(&id, None).await.unwrap().matches[1].state,
+        MatchState::Kit
+    );
+
+    for (index, (vendor, kind, gauge, expected)) in [
+        (None, Some("holder"), Some(64.0), MatchState::Review),
+        (
+            Some("Other"),
+            Some("holder"),
+            Some(64.0),
+            MatchState::Review,
+        ),
+        (Some("Acme"), None, Some(64.0), MatchState::Review),
+        (Some("Acme"), Some("drill"), Some(64.0), MatchState::Review),
+        (Some("Acme"), Some("holder"), None, MatchState::Review),
+        (
+            Some("Acme"),
+            Some("holder"),
+            Some(63.99),
+            MatchState::Conflict,
+        ),
+        (
+            Some(" ACME "),
+            Some("holder"),
+            Some(64.0001),
+            MatchState::Kit,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        job.file_id = format!("case-{index}");
+        let holder = &mut job.components[1];
+        holder.vendor = vendor.map(String::from);
+        holder.kind = kind.map(String::from);
+        holder.length_mm = gauge;
+        holder.part_number = Some("h1".into());
+        store
+            .import_fusion(write(&job.file_id), &job)
+            .await
+            .unwrap();
+        let check = store
+            .fusion_document(&job.id().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(check.matches[1].state, expected);
+        assert!(check.matches[1].product.is_none());
+    }
+    let mut relabeled = kit.product.clone();
+    relabeled.name = "Changed kit".into();
+    store
+        .revise(write("rename"), "kit", kit.revision, &relabeled)
+        .await
+        .unwrap();
+    let view = store.fusion_document(&id, None).await.unwrap();
+    assert_eq!(view.matches[1].state, MatchState::Review);
+    assert!(view.matches[1].kit_references.is_empty());
+}
+
+#[tokio::test]
+async fn fusion_kit_checks_all_parents_and_never_masks_a_loose_product_conflict() {
+    let (_dir, store) = setup().await;
+    let job = kit_job();
+    let id = job.id().unwrap();
+    store.import_fusion(write("design"), &job).await.unwrap();
+    for i in 0..9 {
+        let kit = create(&store, &format!("kit{i}"), Kind::ToolSet, 1).await;
+        let sheet = kit_sheet(&kit.product, if i == 8 { 75.0 } else { 64.0 });
+        store
+            .publish(write(&format!("sheet{i}")), &kit.id, 0, &sheet)
+            .await
+            .unwrap();
+    }
+    let view = store.fusion_document(&id, None).await.unwrap();
+    assert_eq!(view.matches[1].state, MatchState::Conflict);
+    assert!(view.matches[1].product.is_none());
+    let other = store.get("kit8").await.unwrap();
+    act(&store, &other, "retire", Action::Retire).await.unwrap();
+    let view = store.fusion_document(&id, None).await.unwrap();
+    assert_eq!(view.matches[1].state, MatchState::Kit);
+    assert_eq!(view.matches[1].kit_references.len(), 8);
+    let loose = create(&store, "H1", Kind::Holder, 1).await;
+    let view = store.fusion_document(&id, None).await.unwrap();
+    assert_eq!(view.matches[1].state, MatchState::Exact);
+    assert_eq!(
+        view.matches[1].product,
+        Some(Identity::from(&loose.product))
+    );
+    let spec: Sheet = serde_json::from_value(json!({
+        "product":Identity::from(&loose.product),
+        "sources":[{"authority":"manufacturer","title":"Holder","part_number":"H1",
+            "url":"https://example.org/holder","retrieved_at":"2026-01-01T00:00:00Z"}],
+        "profile":{"measurements":[{"dimension":"gauge_length_mm","value":75.0,"source":0}]}
+    }))
+    .unwrap();
+    store
+        .publish(write("loose-spec"), "H1", 0, &spec)
+        .await
+        .unwrap();
+    let view = store.fusion_document(&id, None).await.unwrap();
+    assert_eq!(view.matches[1].state, MatchState::Conflict);
+    assert!(view.matches[1].product.is_none());
+}
+
+#[test]
+fn fusion_kit_members_are_not_quantities_aliases_or_unverified_specs() {
+    let kit = stock("kit", Kind::ToolSet, 1);
+    let mut sheet = kit_sheet(&kit.product, 64.0);
+    sheet.validate().unwrap();
+    let mut wire = serde_json::to_value(&sheet).unwrap();
+    wire["profile"]["kit_holders"][0]["quantity"] = json!(2);
+    assert!(serde_json::from_value::<Sheet>(wire).is_err());
+    for gauge in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut bad = sheet.clone();
+        bad.profile.kit_holders[0].gauge_length_mm = gauge;
+        assert!(bad.validate().is_err());
+    }
+    for index in [0, 1] {
+        let mut bad = sheet.clone();
+        bad.sources[index].authority = crate::catalog::Authority::Distributor;
+        assert!(bad.validate().is_err());
+    }
+    let mut bad = sheet.clone();
+    bad.profile.kit_holders[0].part_number = "H2".into();
+    assert!(bad.validate().is_err());
+    let mut bad = sheet.clone();
+    bad.product.kind = Kind::Holder;
+    assert!(bad.validate().is_err());
+    let mut bad = sheet.clone();
+    bad.sources[1].part_number = Some("KIT".into());
+    bad.profile.kit_holders[0].part_number = "KIT".into();
+    assert!(bad.validate().is_err());
+    let mut other = sheet.profile.kit_holders[0].clone();
+    other.part_number = "h1".into();
+    other.source = 2;
+    sheet.profile.kit_holders.push(other);
+    sheet.sources.push(sheet.sources[1].clone());
+    sheet.sources[2].part_number = Some("h1".into());
+    assert!(sheet.validate().is_err());
+}

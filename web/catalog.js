@@ -289,6 +289,9 @@ function references(parent, sheet, ui) {
       ...sheet.profile.supported_models
         .filter(fromHere)
         .map((m) => ["Model", m.model]),
+      ...(sheet.profile.kit_holders ?? [])
+        .filter(fromHere)
+        .map((h) => ["Included holder", h.gauge_length_mm + " mm gauge"]),
       ...sheet.properties.filter(fromHere).map((p) => [p.name, p.value]),
       ...sheet.files
         .filter(fromHere)

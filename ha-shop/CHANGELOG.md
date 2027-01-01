@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0
+
+- **Setups** identifies holders listed in a kit by manufacturer, part number
+  and gauge length. **View kits** opens the parent sets. No loose holders
+  are added to inventory, even when several kits list the same model.
+- **Review matches** and `ha-shop fusion review` skip identified kit holders.
+  Use **Kit matches** or `ha-shop fusion review --all --json` to see them.
+- Upgrade the service, companion and CLI before publishing kit membership.
+  Back up the database first. Older versions cannot read the new sheets.
+
 ## 0.6.0
 
 - Scan saved Fusion setups and review operation order, toolpath status,

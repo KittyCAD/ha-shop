@@ -1914,3 +1914,132 @@ async def test_denied_fusion_refresh_clears_private_designs(
     await expect(page.locator("#views")).to_be_hidden()
     await expect(page.locator("#setups")).to_be_empty()
     await expect(page.get_by_text("Drill bolt circle", exact=False)).to_have_count(0)
+
+
+async def seed_kit_holders(client: aiohttp.ClientSession) -> None:
+    for code, name in [
+        ("SET-1", "ER16 collet chuck set"),
+        ("SET-2", "Mixed ER collet chuck and spindle tooling kit"),
+    ]:
+        kit = {
+            "id": code,
+            "kind": "tool_set",
+            "name": name,
+            "manufacturer": "Acme",
+            "part_number": code,
+        }
+        response = await client.post(
+            "/v1/inventory",
+            json={
+                "id": code,
+                "product": kit,
+                "quantity": 3,
+                "details": {"location": "Rack C"},
+            },
+            headers={"Idempotency-Key": code},
+        )
+        assert response.status == 200, await response.text()
+        source = {
+            "authority": "manufacturer",
+            "url": "https://example.org/set",
+            "retrieved_at": "2026-01-01T00:00:00Z",
+        }
+        response = await client.put(
+            f"/v1/products/{code}/catalog",
+            headers={"Idempotency-Key": f"spec-{code}", "If-Match": '"0"'},
+            json={
+                "product": kit,
+                "sources": [
+                    {**source, "title": "Kit contents", "part_number": code},
+                    {
+                        **source,
+                        "title": "Holder specifications",
+                        "part_number": "CH-64",
+                        "cross_reference": {
+                            "inventory_part_number": code,
+                            "basis": "Listed holder",
+                        },
+                    },
+                ],
+                "profile": {
+                    "kit_holders": [
+                        {"part_number": "CH-64", "gauge_length_mm": 64, "source": 1}
+                    ]
+                },
+            },
+        )
+        assert response.status == 200, await response.text()
+    job = json.loads(setup_scan())
+    job["components"][1].update(vendor="Acme", part_number="CH-64")
+    response = await client.post(
+        "/v1/fusion/documents", json=job, headers={"Idempotency-Key": "kit-job"}
+    )
+    assert response.status == 200, await response.text()
+
+
+@pytest.mark.parametrize("width", [320, 390, 1280])
+@pytest.mark.parametrize("theme", ["light", "dark"])
+async def test_kit_holder_is_one_model_not_a_spare(
+    page: Page, service: str, width: int, theme: Literal["light", "dark"]
+) -> None:
+    await page.set_viewport_size({"width": width, "height": 844})
+    await page.emulate_media(color_scheme=theme)
+    folder = Path("artifacts/ui")
+    await asyncio.to_thread(folder.mkdir, parents=True, exist_ok=True)
+    path = folder / f"{width}-{theme}-kit"
+    async with aiohttp.ClientSession(
+        base_url=service, headers={"Authorization": f"Bearer {TOKEN}"}
+    ) as client:
+        await seed_kit_holders(client)
+        before = await (await client.get("/v1/inventory")).json()
+        if theme == "dark":
+            await page.route(
+                "**/v1/system",
+                lambda r: r.fulfill(json={"version": "0.7.0", "access": "reader"}),
+            )
+        await embedded_panel(page)
+        await page.get_by_role("link", name="Setups", exact=True).click()
+        panel = page.locator("#setups")
+        dialog = page.get_by_role("dialog")
+        await panel.get_by_role("link", name="Review matches (0)").click()
+        await expect(panel.get_by_text("Nothing left to match.")).to_be_visible()
+        await panel.get_by_role("button", name="Kit matches").click()
+        await panel.get_by_role("searchbox").fill("SET2")
+        row = panel.get_by_role("link", name="Short collet chuck")
+        await expect(row).to_have_count(1)
+        await expect(row).to_contain_text("Kit match")
+        await page.screenshot(path=f"{path}-list.png", animations="disabled")
+        await panel.get_by_role("link", name="All setups").click()
+        await panel.get_by_role("searchbox").fill("SET1")
+        await panel.get_by_role("link", name="Latch plate").click()
+        await expect(panel.locator("#operation-10")).to_contain_text("Kit match")
+        await panel.locator("#operation-10").press("Enter")
+        view = panel.get_by_role("link", name="View kits", exact=True)
+        await view.scroll_into_view_if_needed()
+        await expect_touch_target(view)
+        await view.press("Enter")
+        await expect(dialog).to_have_accessible_name("Kit holder")
+        await expect(dialog).to_contain_text("No loose spare is counted")
+        await expect(dialog.get_by_role("link", name="Rack C")).to_have_count(2)
+        await expect(dialog.get_by_role("button", name="Save match")).to_have_count(0)
+        assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        await page.screenshot(path=f"{path}-detail.png", animations="disabled")
+        change = dialog.get_by_text("Change match", exact=True)
+        if theme == "dark":
+            await expect(change).to_have_count(0)
+        else:
+            await change.press("Enter")
+            await expect(
+                dialog.get_by_role("button", name="Leave unmatched")
+            ).to_be_visible()
+        await page.keyboard.press("Escape")
+        await expect(view).to_be_focused()
+        await view.press("Enter")
+        kit = dialog.get_by_role("link", name="ER16 collet chuck set")
+        await kit.scroll_into_view_if_needed()
+        await expect_touch_target(kit)
+        await kit.press("Enter")
+        await dialog.get_by_text("Specifications & files", exact=True).click()
+        await dialog.get_by_text("All specifications & sources").click()
+        await expect(dialog.get_by_text("64 mm gauge", exact=True)).to_be_visible()
+        assert before == await (await client.get("/v1/inventory")).json()

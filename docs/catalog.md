@@ -112,6 +112,32 @@ from current results until reconciled. Publishing an identical sheet at its
 current revision has no effect. To withdraw an attachment, publish a revision
 without it; authenticated readers can still access history.
 
+## Kit holders
+
+From 0.7, a `tool_set` sheet can identify holder models for saved Fusion
+setups. Include the manufacturer's listing for the kit itself and a
+manufacturer source for each included holder, with a `cross_reference` back
+to the kit code. Check that both products share a manufacturer and the kit
+actually lists that order code. For example, if source 1 is the holder:
+
+```json
+{
+  "kit_holders": [
+    {"part_number": "CH-64", "gauge_length_mm": 64, "source": 1}
+  ]
+}
+```
+
+Add this field **inside `profile`**. Keep the rest of the sheet. List each
+code once, regardless of pack size. Use the holder's published gauge length,
+not overall tool length or assembly length. No quantities are accepted.
+Cross-references, family files, names and free text alone do not establish
+membership. If current kits disagree on gauge, the holder stays in review.
+The read API shows up to eight related kits; all are checked for conflicts.
+
+Update the service, companion and CLI before publishing this field. An older
+service cannot read the new sheets. Keep a pre-upgrade database backup.
+
 ## API and local storage
 
 Use `/v1` directly or `/api/ha_shop/v1` through HA. The [OpenAPI

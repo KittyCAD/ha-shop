@@ -6,7 +6,7 @@
   "description": {
     "": "Read saved Fusion setups into Shop. Separately sync confirmed stock to a dedicated local library."
   },
-  "version": "0.6.0",
+  "version": "0.7.0",
   "runOnStartup": false,
   "supportedOS": "windows|mac",
   "editEnabled": true

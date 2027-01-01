@@ -50,8 +50,12 @@ with the prior version in its cache publishes the empty setup list.
   designs, tools or libraries and never regenerates or posts code.
 - Unique manufacturer and part matches, including documented single-part
   Fusion catalog data, must agree with known types and dimensions. A T number,
-  name, diameter or supplier cross-reference alone is not a match. Kits are
-  references, not separate pieces. A missing holder stays missing.
+  name, diameter or supplier cross-reference alone is not a match.
+- **Kit match** identifies a holder model, not a spare. If there is no
+  stand-alone match or conflict, Shop checks manufacturer, part number and
+  gauge length against [documented kit contents](../docs/catalog.md#kit-holders).
+  Open **View kit** or **View kits** to find the parent sets. Check the
+  physical kit before use. A missing holder stays missing.
 - Confirmations are scoped to a hub and a specific cutter or holder identity,
   including its geometry. A changed product goes back to review. Matching
   neither reserves inventory nor pairs anything to a machine. Check the actual
@@ -71,7 +75,15 @@ ha-shop fusion review --json
 # After checking the proposed product and where the component is used:
 ha-shop fusion match "$component_id" "$product_id" --revision "$revision"
 ha-shop fusion review --all
+ha-shop fusion review --all --json | jq '.[] | select(.state == "kit") | {holder: .component.part_number, kits: [.kit_references[].part_number]}'
 ```
+
+In Shop 0.7 and later, `state: "kit"` has `product: null`. It is omitted from
+the default review queue. Each result is one Fusion definition, **not** a
+quantity. Never add up kit references, setups or uses to infer stock.
+For other states, kit references are hints only. Adding a stand-alone product,
+changing a kit sheet or retiring a kit updates matching without another scan.
+The optional library sync below never selects a kit as a holder.
 
 For Codex or another read-only integration: “Use `ha-shop fusion list --json`
 and `ha-shop fusion show ID --json`. Group unresolved components by vendor
