@@ -1970,7 +1970,9 @@ async def seed_kit_holders(client: aiohttp.ClientSession) -> None:
         )
         assert response.status == 200, await response.text()
     job = json.loads(setup_scan())
-    job["components"][1].update(vendor="Acme", part_number="CH-64")
+    job["components"][1].update(
+        vendor="Acme", part_number="CH-64", name="Old description, 80 mm gauge"
+    )
     response = await client.post(
         "/v1/fusion/documents", json=job, headers={"Idempotency-Key": "kit-job"}
     )
@@ -2005,20 +2007,27 @@ async def test_kit_holder_is_one_model_not_a_spare(
         await expect(panel.get_by_text("Nothing left to match.")).to_be_visible()
         await panel.get_by_role("button", name="Kit matches").click()
         await panel.get_by_role("searchbox").fill("SET2")
-        row = panel.get_by_role("link", name="Short collet chuck")
+        row = panel.get_by_role("link", name="Acme CH-64")
         await expect(row).to_have_count(1)
         await expect(row).to_contain_text("Kit match")
+        await expect(row).to_contain_text("64 mm gauge")
+        await expect(row).not_to_contain_text("80 mm gauge")
         await page.screenshot(path=f"{path}-list.png", animations="disabled")
         await panel.get_by_role("link", name="All setups").click()
         await panel.get_by_role("searchbox").fill("SET1")
         await panel.get_by_role("link", name="Latch plate").click()
         await expect(panel.locator("#operation-10")).to_contain_text("Kit match")
+        await expect(panel.locator("#operation-10")).to_contain_text("Acme CH-64")
+        await expect(panel.locator("#operation-10")).not_to_contain_text("80 mm gauge")
         await panel.locator("#operation-10").press("Enter")
         view = panel.get_by_role("link", name="View kits", exact=True)
         await view.scroll_into_view_if_needed()
         await expect_touch_target(view)
         await view.press("Enter")
         await expect(dialog).to_have_accessible_name("Kit holder")
+        await expect(dialog).to_contain_text(
+            "Fusion label: Old description, 80 mm gauge"
+        )
         await expect(dialog).to_contain_text("No loose spare is counted")
         await expect(dialog.get_by_role("link", name="Rack C")).to_have_count(2)
         await expect(dialog.get_by_role("button", name="Save match")).to_have_count(0)

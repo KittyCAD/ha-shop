@@ -63,6 +63,15 @@ function size(c) {
 function description(c) {
   return join(c.vendor, c.part_number, size(c));
 }
+// Fusion descriptions are editable and can name a different gauge. Lead
+// with the identity and gauge we actually matched, not the free-text label.
+function modelName(m) {
+  const c = m.component;
+  return kitMatch(m) ? [c.vendor, c.part_number].join(" ") : label(c);
+}
+function modelDetails(m) {
+  return kitMatch(m) ? size(m.component) : description(m.component);
+}
 function matchText(m) {
   return (
     m &&
@@ -153,7 +162,7 @@ function schematic(m) {
         }[c.kind] ?? "assembly");
   return {
     product: {
-      name: label(c),
+      name: modelName(m),
       kind: m.product?.kind ?? kind,
       geometry: { verified: false },
     },
@@ -504,10 +513,9 @@ export class FusionPanel {
           this.nav,
           this.page + "/match/" + m.id,
           "match-" + m.id,
-          label(c),
+          modelName(m),
           join(
-            c.vendor,
-            c.part_number,
+            kitMatch(m) ? size(c) : join(c.vendor, c.part_number),
             c.role === "holder" ? "Holder" : "Cutter",
             count(n, "setup"),
           ),
@@ -656,10 +664,11 @@ export class FusionPanel {
           cutter?.product?.name ||
           cutter?.component.name ||
           cutter?.component.kind;
-        const holderName =
-          holder?.product?.name ||
-          holder?.component.name ||
-          holder?.component.part_number;
+        const holderName = kitMatch(holder)
+          ? join(modelName(holder), modelDetails(holder))
+          : holder?.product?.name ||
+            holder?.component.name ||
+            holder?.component.part_number;
         copy.append(
           element("span", "equipment-card-name", join(tool, op.name)),
           element(
@@ -847,9 +856,9 @@ export class FusionPanel {
         element(
           "span",
           "equipment-card-name",
-          join(name, m.product?.name ?? label(c)),
+          join(name, m.product?.name ?? modelName(m)),
         ),
-        element("span", "equipment-card-meta", description(c)),
+        element("span", "equipment-card-meta", modelDetails(m)),
       );
       const actions = element("div", "actions kit-row-status");
       if (m.state !== "review") actions.append(badge(m));
@@ -890,9 +899,11 @@ export class FusionPanel {
     );
     body.append(
       line,
-      element("h3", "", label(c)),
-      element("p", "muted", description(c)),
+      element("h3", "", modelName(m)),
+      element("p", "muted", modelDetails(m)),
     );
+    if (kitMatch(m) && c.name)
+      body.append(element("p", "muted", "Fusion label: " + c.name));
     const productLink = (product) => {
       const item = this.items.find(
         (i) => !i.stock.retired && sameProduct(product, i.product),
